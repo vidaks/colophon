@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+- **Adjudication model:** `resolve` and `verify` now use Claude Haiku 5.5 instead of Claude Haiku 4.5. It reports lower confidence for the same choice, so fewer matches pass the auto-apply threshold and more verifications return unverifiable. In a replay of 39 production prompts, no result passed a threshold that Haiku 4.5 had not passed.
+
 ## [0.3.0] — 2026-10-06
 
 ### Added

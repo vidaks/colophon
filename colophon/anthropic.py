@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-MODEL = "claude-haiku-4-5-20251001"
+MODEL = "claude-haiku-5-5"
 API = "https://api.anthropic.com/v1/messages"
 
 
