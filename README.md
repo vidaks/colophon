@@ -69,6 +69,7 @@ Copy `.env.example` to `.env` and configure the settings for your environment:
 | `COLOPHON_ADMIN_USER` / `COLOPHON_ADMIN_GROUP` | Admin username and group used for authentication |
 | `COLOPHON_HARDCOVER_KEY` | Hardcover API key (or use `COLOPHON_HARDCOVER_QUERY_CMD`) |
 | `ANTHROPIC_API_KEY` | Anthropic API key for candidate resolution (optional if using `claude` CLI) |
+| `COLOPHON_MODEL` | Model used for candidate adjudication (default: `claude-haiku-5-5`) |
 | `COLOPHON_DB`, `COLOPHON_REPORTS` | Storage paths for the SQLite changelog and generated reports |
 | `COLOPHON_RESOLVE_RETRY_DAYS` | Number of days before retrying previously unmatched books (default: `0`, never) |
 | `COLOPHON_BOOKS_ROOT` | Host path to the ebook library. When set, `resolve` can inspect local EPUB files for metadata if online matching confidence is low |
