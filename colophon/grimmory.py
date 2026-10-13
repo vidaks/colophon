@@ -164,11 +164,14 @@ SNAPSHOT_COLS = [
 ]
 
 
-def _db(sql):
+def _db(sql, raw=False):
     # root (the deployed timer) calls podman directly; the dev user needs sudo.
     podman = ["podman"] if os.geteuid() == 0 else ["sudo", "podman"]
+    # Batch output escapes backslashes, which corrupts a JSON value's \". Raw output
+    # keeps it, but only suits single-value reads: a newline in a value splits the row.
+    flags = ["-N", "-r"] if raw else ["-N"]
     r = subprocess.run(
-        podman + ["exec", DB_CONTAINER, "mariadb", "-uroot", DB_NAME, "-N", "-e", sql],
+        podman + ["exec", DB_CONTAINER, "mariadb", "-uroot", DB_NAME, *flags, "-e", sql],
         capture_output=True, text=True,
     )
     if r.returncode != 0:
@@ -228,7 +231,7 @@ def snapshot(book_id):
     """Current metadata for a book as a dict, or None if it doesn't exist."""
     bid = int(book_id)
     pairs = ",".join(f"'{c}',{c}" for c in SNAPSHOT_COLS)
-    out = _db(f"SELECT JSON_OBJECT({pairs}) FROM book_metadata WHERE book_id={bid};").strip()
+    out = _db(f"SELECT JSON_OBJECT({pairs}) FROM book_metadata WHERE book_id={bid};", raw=True).strip()
     if not out:
         return None
     snap = json.loads(out)
