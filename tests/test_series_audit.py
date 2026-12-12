@@ -427,16 +427,24 @@ class VerdictCacheDuplicates(unittest.TestCase):
 
 class MaintainSeriesPhase(unittest.TestCase):
     def setUp(self):
-        self._bf, self._rs, self._sa, self._stuck = (
-            maintain.backfill.run, maintain.run_resolve, maintain.series_audit.run,
-            maintain._gather_stuck)
+        self._bf, self._rs, self._dd, self._sa, self._up, self._stuck = (
+            maintain.backfill.run, maintain.run_resolve, maintain.dedup.run,
+            maintain.series_audit.run, maintain.upcoming.run, maintain._gather_stuck)
         maintain.backfill.run = lambda *a, **k: {"errors": 0, "aborted": False, "proposals": [], "healed": 0}
         maintain.run_resolve = lambda *a, **k: {"proposals": []}
+        maintain.dedup.run = lambda *a, **k: {
+            "total": 0, "groups": [], "file_groups": [], "deleted": [],
+            "deleted_files": [], "protected": 0, "errors": [],
+        }
+        maintain.upcoming.run = lambda *a, **k: {
+            "scanned": 0, "due": 0, "tracked": 0, "notified": [], "errors": [],
+        }
         maintain._gather_stuck = lambda store: []
 
     def tearDown(self):
-        (maintain.backfill.run, maintain.run_resolve, maintain.series_audit.run,
-         maintain._gather_stuck) = self._bf, self._rs, self._sa, self._stuck
+        (maintain.backfill.run, maintain.run_resolve, maintain.dedup.run,
+         maintain.series_audit.run, maintain.upcoming.run, maintain._gather_stuck) = (
+            self._bf, self._rs, self._dd, self._sa, self._up, self._stuck)
 
     def test_series_phase_runs(self):
         maintain.series_audit.run = lambda **k: {

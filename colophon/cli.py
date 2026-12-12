@@ -220,6 +220,18 @@ def cmd_series_audit(args, g, store):
     return 0
 
 
+def cmd_upcoming(args, g, store):
+    from .upcoming import render, run as upcoming_run
+    res = upcoming_run(store, apply=args.apply, force=args.force, limit=args.limit)
+    report = render(res)
+    path = os.path.join(_reports_dir(), f"upcoming-{time.strftime('%Y%m%dT%H%M%S')}.md")
+    with open(path, "w") as f:
+        f.write(report)
+    print(report)
+    print(f"\n(report written to {path})")
+    return 0 if not res["errors"] else 1
+
+
 def cmd_oversight(args, g, store):
     from . import oversight
     res = oversight.review(store, days=args.days)
@@ -364,6 +376,13 @@ def main(argv=None):
         action="store_true",
         help="ignore cached verdicts and re-query Hardcover for every book",
     )
+    up = sub.add_parser(
+        "upcoming",
+        help="track upcoming sequels in owned series and push release-day alerts (dry-run unless --apply)",
+    )
+    up.add_argument("--apply", action="store_true", help="update tracking cache and send release-day notifications")
+    up.add_argument("--force", action="store_true", help="ignore 24-hour per-series scan TTL")
+    up.add_argument("--limit", type=int, default=10, help="maximum series to scan per run")
     ov = sub.add_parser(
         "oversight",
         help="review changelog entries for repeated updates or errors",
@@ -408,6 +427,7 @@ def main(argv=None):
         "backfill": (cmd_backfill, "gs"), "enrich": (cmd_enrich, "gs"),
         "audit": (cmd_audit, ""), "resolve": (cmd_resolve, "gs"),
         "series-audit": (cmd_series_audit, "gs"), "dedup": (cmd_dedup, "gs"),
+        "upcoming": (cmd_upcoming, "s"),
         "oversight": (cmd_oversight, "s"),
         "maintain": (cmd_maintain, "gs"), "verify": (cmd_verify, ""),
     }[args.cmd]

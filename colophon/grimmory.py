@@ -172,6 +172,13 @@ class Grimmory:
             raise GrimmoryError(f"DELETE /books?ids={ids} returned {st}: {resp[:200]}")
         return resp
 
+    def get_book(self, book_id):
+        """Fetch one book record from the server REST API."""
+        st, resp = self._call("GET", f"/books/{int(book_id)}")
+        if st != 200:
+            raise GrimmoryError(f"GET /books/{book_id} returned {st}: {resp[:200]}")
+        return json.loads(resp)
+
     def delete_book_file(self, book_id, file_id):
         """Delete one secondary file attached to a book (requires COLOPHON_ALLOW_DELETE=1)."""
         if os.environ.get("COLOPHON_ALLOW_DELETE") != "1":
@@ -362,6 +369,19 @@ _DEDUP_INVENTORY = (
     "WHERE b.deleted IS NULL OR b.deleted=0;"
 )
 
+_MULTIFILE_BOOKS = (
+    "SELECT f.book_id, IFNULL(bm.title,''), f.id, IFNULL(f.file_name,''), "
+    "IFNULL(f.file_size_kb,0) "
+    "FROM book_file f "
+    "JOIN book b ON b.id=f.book_id "
+    "JOIN book_metadata bm ON bm.book_id=f.book_id "
+    "WHERE (b.deleted IS NULL OR b.deleted=0) AND f.is_book=1 "
+    "AND f.book_id IN ("
+    "  SELECT book_id FROM book_file WHERE is_book=1 GROUP BY book_id HAVING COUNT(*)>1"
+    ") "
+    "ORDER BY f.book_id, f.id;"
+)
+
 
 def survey_broken_isbn(limit):
     """book_ids with a Hardcover id but a missing/malformed, UNLOCKED ISBN — the
@@ -435,6 +455,25 @@ def dedup_inventory():
             "file_names": file_names, "formats": formats, "has_progress": c[10] == "1",
         })
     return rows
+
+
+def multifile_books():
+    """Live books that carry more than one book_file row (is_book=1)."""
+    grouped = {}
+    for line in _db(_MULTIFILE_BOOKS).splitlines():
+        c = line.split("\t")
+        if len(c) < 5:
+            continue
+        bid = int(c[0])
+        entry = grouped.setdefault(bid, {"book_id": bid, "title": c[1], "files": []})
+        fname = c[3]
+        entry["files"].append({
+            "file_id": int(c[2]),
+            "file_name": fname,
+            "format": os.path.splitext(fname)[1].lstrip(".").lower(),
+            "kb": int(c[4] or 0),
+        })
+    return list(grouped.values())
 
 
 def signature(snap):

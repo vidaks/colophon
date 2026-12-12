@@ -24,8 +24,22 @@ def _clean_title_key(title):
 
 
 def _primary_author_key(authors):
-    first = (authors or "").split(",")[0].strip()
-    return matcher._norm(first)
+    raw = (authors or "").strip()
+    if not raw:
+        return ""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) == 2:
+        left_tokens = matcher._norm(parts[0]).split()
+        right_tokens = matcher._norm(parts[1]).split()
+        if (
+            len(left_tokens) == 1
+            and 1 <= len(right_tokens) <= 3
+            and (len(right_tokens) <= 2 or any(len(t) == 1 for t in right_tokens))
+        ):
+            # Single inverted author ("Swan, T L" or "Tolkien, J.R.R.")
+            return " ".join(sorted(set(left_tokens + right_tokens)))
+    first = parts[0] if parts else raw
+    return " ".join(sorted(set(matcher._norm(first).split())))
 
 
 def _series_conflict(a, b):
@@ -127,8 +141,53 @@ def find_duplicates(inventory):
     return groups
 
 
+def find_redundant_files(multifile_rows, get_primary_id_fn):
+    """Find non-primary book_file rows strictly inferior to or smaller than primary."""
+    groups = []
+    for row in multifile_rows:
+        bid = row["book_id"]
+        files = row.get("files") or []
+        if len(files) < 2:
+            continue
+        primary_id = get_primary_id_fn(bid)
+        if primary_id is None:
+            continue
+        primary = next((f for f in files if f["file_id"] == primary_id), None)
+        if primary is None:
+            continue
+        p_rank = _FORMAT_RANK.get(primary.get("format") or "", 0)
+        p_kb = int(primary.get("kb") or 0)
+        redundant, kept_larger = [], []
+        for f in files:
+            if f["file_id"] == primary_id:
+                continue
+            f_rank = _FORMAT_RANK.get(f.get("format") or "", 0)
+            f_kb = int(f.get("kb") or 0)
+            if f_rank < p_rank or (f_rank == p_rank and f_kb <= p_kb):
+                redundant.append(f)
+            else:
+                kept_larger.append(f)
+        if redundant:
+            groups.append({
+                "book_id": bid,
+                "title": row.get("title") or "",
+                "primary_file": primary,
+                "redundant_files": redundant,
+                "kept_larger": kept_larger,
+            })
+    groups.sort(key=lambda g: g["book_id"])
+    return groups
+
+
 def allow_delete_enabled():
     return os.environ.get("COLOPHON_ALLOW_DELETE") == "1"
+
+
+def _primary_file_id(g, book_id):
+    data = g.get_book(book_id) or {}
+    pf = data.get("primaryFile") or {}
+    pid = pf.get("id")
+    return int(pid) if pid is not None else None
 
 
 def run(g=None, store=None, apply=False, allow_delete=None):
@@ -137,19 +196,32 @@ def run(g=None, store=None, apply=False, allow_delete=None):
         allow_delete = allow_delete_enabled()
     inventory = grimmory.dedup_inventory()
     groups = find_duplicates(inventory)
-    deleted, errors, skipped_protected = [], [], 0
+    deleted, deleted_files, errors, skipped_protected = [], [], [], 0
+    file_groups = []
+    if g is not None and hasattr(g, "get_book"):
+        multifile = grimmory.multifile_books()
+        if multifile:
+            def _safe_primary(bid):
+                try:
+                    return _primary_file_id(g, bid)
+                except Exception as e:  # noqa: BLE001 — surface lookup error without aborting scan
+                    errors.append(f"book={bid} primary-file lookup: {str(e)[:160]}")
+                    return None
+            file_groups = find_redundant_files(multifile, _safe_primary)
     for grp in groups:
         skipped_protected += len(grp["protected"])
     run_id = (store.new_run_id() + "-dedup") if (apply and allow_delete and store) else None
     if apply and not allow_delete:
         return {
-            "total": len(inventory), "groups": groups, "deleted": deleted,
+            "total": len(inventory), "groups": groups, "file_groups": file_groups,
+            "deleted": deleted, "deleted_files": deleted_files,
             "protected": skipped_protected, "errors": errors, "apply": False,
             "blocked_reason": "COLOPHON_ALLOW_DELETE=1 required to delete books",
             "run_id": None,
         }
-    if apply and groups:
+    if apply and (groups or file_groups):
         assert_preconditions(g)
+        deleted_book_ids = set()
         for grp in groups:
             if not grp["losers"]:
                 continue
@@ -160,6 +232,7 @@ def run(g=None, store=None, apply=False, allow_delete=None):
                 g.delete_books(loser_ids)
                 for m in grp["losers"]:
                     bid = m["book_id"]
+                    deleted_book_ids.add(bid)
                     deleted.append({"book_id": bid, "title": m.get("title"),
                                     "kept_book_id": keep["book_id"], "reason": grp["reason"]})
                     if store:
@@ -174,8 +247,37 @@ def run(g=None, store=None, apply=False, allow_delete=None):
                         store.record(run_id, bid, "dedup-delete", dry_run=False, ok=False,
                                      error=err, before=snaps.get(bid),
                                      target={"kept_book_id": keep["book_id"], "reason": grp["reason"]})
+        for fg in file_groups:
+            bid = fg["book_id"]
+            if bid in deleted_book_ids:
+                continue
+            pf = fg["primary_file"]
+            for rf in fg["redundant_files"]:
+                try:
+                    g.delete_book_file(bid, rf["file_id"])
+                    deleted_files.append({
+                        "book_id": bid, "title": fg["title"],
+                        "file_id": rf["file_id"], "file_name": rf["file_name"],
+                        "format": rf["format"], "kb": rf["kb"],
+                        "kept_file_id": pf["file_id"],
+                    })
+                    if store:
+                        store.record(
+                            run_id, bid, "dedup-delete-file", dry_run=False, ok=True,
+                            before=rf, target={"kept_file_id": pf["file_id"], "primary_kb": pf["kb"]},
+                        )
+                except Exception as e:  # noqa: BLE001 — record failure, continue remaining files
+                    err = str(e)[:160]
+                    errors.append(f"book={bid} delete_file={rf['file_id']}: {err}")
+                    if store:
+                        store.record(
+                            run_id, bid, "dedup-delete-file", dry_run=False, ok=False,
+                            error=err, before=rf,
+                            target={"kept_file_id": pf["file_id"], "primary_kb": pf["kb"]},
+                        )
     return {
-        "total": len(inventory), "groups": groups, "deleted": deleted,
+        "total": len(inventory), "groups": groups, "file_groups": file_groups,
+        "deleted": deleted, "deleted_files": deleted_files,
         "protected": skipped_protected, "errors": errors, "apply": apply,
         "blocked_reason": None, "run_id": run_id,
     }
@@ -183,9 +285,12 @@ def run(g=None, store=None, apply=False, allow_delete=None):
 
 def render(res):
     groups = res["groups"]
+    file_groups = res.get("file_groups") or []
+    deleted_files = res.get("deleted_files") or []
     L = [f"# Colophon duplicate audit — {time.strftime('%Y-%m-%d %H:%M')}",
          f"\n**{res['total']}** live books scanned · **{len(groups)}** duplicate group(s) · "
-         f"**{len(res['deleted'])}** deleted · **{res['protected']}** protected (reading progress) · "
+         f"**{len(res['deleted'])}** books deleted · **{len(file_groups)}** multi-file book(s) · "
+         f"**{len(deleted_files)}** files deleted · **{res['protected']}** protected (reading progress) · "
          f"**{len(res['errors'])}** errors."]
     if res.get("blocked_reason"):
         L.append(f"\n_Delete blocked: {res['blocked_reason']}_")
@@ -200,6 +305,17 @@ def render(res):
         for m in grp["protected"]:
             m_fmt = "/".join(m.get("formats") or ["?"])
             L.append(f"  - protected `{m['book_id']}` {m['title']!r} ({m_fmt}, {m['kb']} KB, has progress)")
+    for fg in file_groups:
+        pf = fg["primary_file"]
+        L.append(
+            f"\n- **PRIMARY FILE** book `{fg['book_id']}` {fg['title']!r} "
+            f"file `{pf['file_id']}` ({pf['format']}, {pf['kb']} KB)"
+        )
+        for rf in fg["redundant_files"]:
+            L.append(
+                f"  - {'DELETED' if res['apply'] else 'drop'} file `{rf['file_id']}` "
+                f"{rf['file_name']!r} ({rf['format']}, {rf['kb']} KB)"
+            )
     if res["errors"]:
         L.append("\n## Errors")
         L += [f"- {e}" for e in res["errors"]]

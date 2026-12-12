@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import time
 
-from . import backfill, dedup, grimmory, series_audit
+from . import backfill, dedup, grimmory, series_audit, upcoming
 from .heal import assert_preconditions
 from .resolver import run_resolve
 
@@ -17,7 +17,7 @@ from .resolver import run_resolve
 def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
     res = {"ts": time.strftime("%Y-%m-%d %H:%M"), "apply": apply, "ok": True,
            "aborted": False, "backfill": None, "resolve": None, "dedup": None,
-           "series": None, "errors": []}
+           "series": None, "upcoming": None, "errors": []}
     if apply:
         try:
             assert_preconditions(g)
@@ -59,6 +59,11 @@ def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
     except Exception as e:  # noqa: BLE001
         res["ok"] = False
         res["errors"].append(f"series: {str(e)[:200]}")
+    # Informational only — upcoming sequel scans and alerts must never fail the run.
+    try:
+        res["upcoming"] = upcoming.run(store, apply=apply, force=force)
+    except Exception as e:  # noqa: BLE001
+        res["upcoming_error"] = str(e)[:200]
     # Informational only — surfacing the enrich stuck-list must never fail the run.
     res["stuck"] = []
     try:
@@ -103,7 +108,8 @@ def _healed_count(res):
     rs = sum(1 for p in (res["resolve"] or {}).get("proposals", []) if p.get("applied"))
     series = res.get("series") or {}
     sa = series.get("healed", 0) + series.get("regrouped", 0)
-    dd = len((res.get("dedup") or {}).get("deleted", []))
+    dd_res = res.get("dedup") or {}
+    dd = len(dd_res.get("deleted", [])) + len(dd_res.get("deleted_files", []))
     return bf + rs + sa + dd
 
 
@@ -188,11 +194,14 @@ def render_summary(res):
 
     dd = res.get("dedup")
     if dd is not None:
+        df = dd.get("deleted_files") or []
         L.append(f"Dedup (redundant copies): {dd['total']} scanned · "
-                 f"{len(dd['groups'])} group(s) · {len(dd['deleted'])} deleted · "
-                 f"{dd['protected']} protected · {len(dd['errors'])} errors")
+                 f"{len(dd['groups'])} group(s) · {len(dd['deleted'])} books deleted · "
+                 f"{len(df)} files deleted · {dd['protected']} protected · {len(dd['errors'])} errors")
         for d in dd["deleted"]:
             L.append(f"  - deleted book {d['book_id']} {d['title']!r} (kept {d['kept_book_id']})")
+        for f in df:
+            L.append(f"  - deleted file {f['file_id']} on book {f['book_id']} {f['title']!r} (kept file {f['kept_file_id']})")
 
     sa = res.get("series")
     if sa:
@@ -210,6 +219,16 @@ def render_summary(res):
                     L.append(f"  + book {b['book_id']} {b['title']!r} — {rec['reason']}")
     else:
         L.append("Series: did not run")
+
+    up = res.get("upcoming")
+    if up is not None:
+        L.append(f"Upcoming sequels: {up['scanned']}/{up['due']} series scanned · "
+                 f"{up['tracked']} tracked · {len(up['notified'])} notified · "
+                 f"{len(up['errors'])} errors")
+        for n in up["notified"]:
+            L.append(f"  ! released {n['release_date']}: {n['series_name']} — {n['title']}")
+    elif res.get("upcoming_error"):
+        L.append(f"Upcoming sequels: error ({res['upcoming_error']})")
 
     stuck = res.get("stuck") or []
     if stuck:

@@ -128,6 +128,27 @@ class Store:
                     reported INTEGER NOT NULL DEFAULT 0
                 )"""
             )
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS series_upcoming(
+                    series_id INTEGER NOT NULL,
+                    hcid TEXT NOT NULL,
+                    series_name TEXT NOT NULL,
+                    position REAL,
+                    title TEXT NOT NULL,
+                    author TEXT,
+                    release_date TEXT NOT NULL,
+                    first_seen_date TEXT NOT NULL,
+                    last_checked TEXT NOT NULL,
+                    notified_at TEXT,
+                    PRIMARY KEY(series_id, hcid)
+                )"""
+            )
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS series_upcoming_scan(
+                    series_name TEXT PRIMARY KEY,
+                    scanned_at REAL NOT NULL
+                )"""
+            )
 
     @contextmanager
     def _conn(self):
@@ -313,6 +334,87 @@ class Store:
         with self._conn() as c:
             return c.executemany("UPDATE series_manual SET reported=1 WHERE book_id=?",
                                  [(int(b),) for b in book_ids]).rowcount
+
+    # --- upcoming sequel tracking and release-day alerts ---
+
+    def upcoming_scan_map(self):
+        with self._conn() as c:
+            return {
+                r["series_name"]: float(r["scanned_at"])
+                for r in c.execute("SELECT series_name, scanned_at FROM series_upcoming_scan")
+            }
+
+    def upcoming_scan_mark(self, series_name, scanned_at=None):
+        ts = time.time() if scanned_at is None else float(scanned_at)
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO series_upcoming_scan(series_name, scanned_at) VALUES(?,?) "
+                "ON CONFLICT(series_name) DO UPDATE SET scanned_at=excluded.scanned_at",
+                (series_name, ts),
+            )
+
+    def upcoming_upsert(self, entry, today_iso):
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        pos = entry.get("position")
+        pos_val = float(pos) if pos is not None else None
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO series_upcoming("
+                "series_id, hcid, series_name, position, title, author, release_date, "
+                "first_seen_date, last_checked, notified_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,NULL) "
+                "ON CONFLICT(series_id, hcid) DO UPDATE SET "
+                "series_name=excluded.series_name, position=excluded.position, "
+                "title=excluded.title, author=excluded.author, "
+                "release_date=excluded.release_date, last_checked=excluded.last_checked",
+                (
+                    int(entry["series_id"]),
+                    str(entry["hcid"]),
+                    entry["series_name"],
+                    pos_val,
+                    entry["title"],
+                    entry.get("author") or "",
+                    entry["release_date"],
+                    today_iso,
+                    now,
+                ),
+            )
+
+    def upcoming_due_for_notify(self, today_iso):
+        with self._conn() as c:
+            return [
+                dict(r)
+                for r in c.execute(
+                    "SELECT * FROM series_upcoming "
+                    "WHERE notified_at IS NULL AND release_date <= ? "
+                    "ORDER BY release_date, series_name, position",
+                    (today_iso,),
+                )
+            ]
+
+    def upcoming_mark_notified(self, series_id, hcid, notified_at=None):
+        ts = notified_at or time.strftime("%Y-%m-%dT%H:%M:%S")
+        with self._conn() as c:
+            return c.execute(
+                "UPDATE series_upcoming SET notified_at=? WHERE series_id=? AND hcid=?",
+                (ts, int(series_id), str(hcid)),
+            ).rowcount
+
+    def upcoming_all(self):
+        with self._conn() as c:
+            return [
+                dict(r)
+                for r in c.execute(
+                    "SELECT * FROM series_upcoming ORDER BY release_date, series_name, position"
+                )
+            ]
+
+    def upcoming_prune_stale(self, cutoff_iso):
+        with self._conn() as c:
+            return c.execute(
+                "DELETE FROM series_upcoming WHERE release_date < ?",
+                (cutoff_iso,),
+            ).rowcount
 
     @staticmethod
     def loads(row, field):
