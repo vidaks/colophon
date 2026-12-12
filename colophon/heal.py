@@ -5,6 +5,7 @@ fields, and requests a metadata refresh. The server populates remaining details 
 the locked edition. Every change is logged; `revert_run` restores the previous state.
 """
 import re
+import time
 
 from .grimmory import GrimmoryError, snapshot, signature, wait_for_change
 from .store import Store
@@ -44,19 +45,20 @@ def heal_book(g, store, run_id, book_id, isbn, hcid=None, slug=None, dry_run=Tru
     sig0 = signature(before)
     try:
         g.put_identity(book_id, isbn, hcid, slug)
+        # Space the server refresh past Colophon's preceding Hardcover call to avoid 429 collisions.
+        time.sleep(1.2)
         g.refresh([book_id])
         after = wait_for_change(book_id, sig0)
-        # wait_for_change returning is not success — it also returns on timeout. This
-        # verifies the IDENTITY landed (the PUT persisted the target ISBN); it cannot
-        # see a failed refresh, because the PUT alone already changes the signature
-        # and leaves isbn_13 == target. A book whose refresh silently failed keeps the
-        # right locked identity and stale derived fields — the next enrich/series pass
-        # can still fill those. What must never happen is recording a heal whose
-        # identity write did NOT stick as ok.
-        if not after or _digits(after.get("isbn_13")) != _digits(isbn):
-            raise ConvergenceError(
-                f"identity did not land: isbn_13={(after or {}).get('isbn_13')!r} "
-                f"!= target {isbn!r}")
+        if isbn is not None:
+            if not after or _digits(after.get("isbn_13")) != _digits(isbn):
+                raise ConvergenceError(
+                    f"identity did not land: isbn_13={(after or {}).get('isbn_13')!r} "
+                    f"!= target {isbn!r}")
+        elif hcid is not None:
+            if not after or str(after.get("hardcover_book_id") or "") != str(hcid):
+                raise ConvergenceError(
+                    f"identity did not land: hardcover_book_id={(after or {}).get('hardcover_book_id')!r} "
+                    f"!= target {hcid!r}")
         store.record(run_id, book_id, "heal", False, True, None, before, after, target)
         return {"book_id": book_id, "ok": True, "before": before, "after": after}
     except Exception as e:
@@ -64,11 +66,32 @@ def heal_book(g, store, run_id, book_id, isbn, hcid=None, slug=None, dry_run=Tru
         raise
 
 
+def heal_series(g, store, run_id, book_id, series_name=None, series_number=None,
+                clear_series=False, dry_run=True):
+    """Update or clear a book's series fields directly via REST PUT with changelog snapshot."""
+    before = snapshot(book_id)
+    target = {"seriesName": series_name, "seriesNumber": series_number, "clearSeries": bool(clear_series)}
+    if before is None:
+        store.record(run_id, book_id, "heal-series", dry_run, False, "book not found", None, None, target)
+        return {"book_id": book_id, "ok": False, "error": "book not found"}
+    if dry_run:
+        store.record(run_id, book_id, "heal-series", True, True, None, before, None, target)
+        return {"book_id": book_id, "ok": True, "dry_run": True, "before": before, "target": target}
+    try:
+        g.put_series(book_id, series_name=series_name, series_number=series_number, clear_series=clear_series)
+        after = snapshot(book_id)
+        store.record(run_id, book_id, "heal-series", False, True, None, before, after, target)
+        return {"book_id": book_id, "ok": True, "before": before, "after": after}
+    except Exception as e:
+        store.record(run_id, book_id, "heal-series", False, False, str(e), before, snapshot(book_id), target)
+        raise
+
+
 def _restore_meta(before):
-    """A metadata PUT body that restores the pre-heal identity + its lock states."""
+    """A metadata PUT body that restores the pre-heal identity + series + lock states."""
     def lock(v):
         return str(v) in ("1", "True", "true")
-    return {
+    meta = {
         "isbn13": before.get("isbn_13") or None,
         "isbn10": before.get("isbn_10") or None,
         "hardcoverBookId": before.get("hardcover_book_id") or None,
@@ -77,17 +100,21 @@ def _restore_meta(before):
         "hardcoverBookIdLocked": lock(before.get("hardcover_book_id_locked")),
         "hardcoverIdLocked": lock(before.get("hardcover_id_locked")),
     }
+    if "series_name_locked" in before:
+        meta["seriesNameLocked"] = lock(before.get("series_name_locked"))
+    if "series_number_locked" in before:
+        meta["seriesNumberLocked"] = lock(before.get("series_number_locked"))
+    if before.get("series_name"):
+        meta["seriesName"] = before.get("series_name")
+    if before.get("series_number") is not None:
+        meta["seriesNumber"] = before.get("series_number")
+    return meta
 
 
 def revert_run(g, store, run_id, dry_run=True):
-    """Undo a run: restore each healed book's pre-heal identity, then refresh.
-
-    Includes FAILED (ok=0) non-dry heal rows: a heal that raised after put_identity
-    has already written and locked the target — filtering on ok would make exactly
-    the writes most worth undoing unreachable. Replaying the before-state onto a book
-    whose write never landed is a harmless no-op (it restores what is already there)."""
+    """Undo a run: restore each healed book's pre-heal metadata, then refresh."""
     rows = [r for r in store.run_changes(run_id)
-            if r["action"] == "heal" and not r["dry_run"]]
+            if r["action"] in ("heal", "heal-series") and not r["dry_run"]]
     rev_run = Store.new_run_id() + "-revert"
     results = []
     for r in rows:
@@ -101,9 +128,27 @@ def revert_run(g, store, run_id, dry_run=True):
             continue
         sig0 = signature(snapshot(bid))
         try:
-            g.put_metadata(bid, _restore_meta(before))
-            g.refresh([bid])
-            after = wait_for_change(bid, sig0)
+            clear_flags = {}
+            if r["action"] == "heal-series":
+                if not before.get("series_name"):
+                    clear_flags.update(seriesName=True, seriesNumber=True, seriesTotal=True)
+                elif before.get("series_number") is None:
+                    clear_flags["seriesNumber"] = True
+            else:
+                for api_key, col in (("isbn13", "isbn_13"), ("isbn10", "isbn_10"),
+                                     ("hardcoverBookId", "hardcover_book_id"),
+                                     ("hardcoverId", "hardcover_id")):
+                    if not before.get(col):
+                        clear_flags[api_key] = True
+            if clear_flags:
+                g.put_metadata(bid, _restore_meta(before), clear_flags=clear_flags)
+            else:
+                g.put_metadata(bid, _restore_meta(before))
+            if r["action"] == "heal":
+                g.refresh([bid])
+                after = wait_for_change(bid, sig0)
+            else:
+                after = snapshot(bid)
             store.record(rev_run, bid, "revert", False, True, None, None, after, before)
             results.append({"book_id": bid, "ok": True, "after": after})
         except Exception as e:

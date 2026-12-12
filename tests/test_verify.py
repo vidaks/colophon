@@ -57,6 +57,19 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["verdict"], verify.UNVERIFIABLE)
         self.assertEqual(r["source"], "no-file-signal")
 
+    def test_disallowed_prose_language_is_mismatch(self):
+        with mock.patch.dict("os.environ", {"COLOPHON_ALLOWED_LANGUAGES": "en,no,tl,ceb"}):
+            r = _run({"hcid": "438682"}, {"opf_isbns": ["9780307781925"], "prose_language": "pl"})
+        self.assertEqual(r["verdict"], verify.MISMATCH)
+        self.assertEqual(r["source"], "disallowed-language")
+
+    def test_colophon_isbn_fallback_matches(self):
+        r = _run({"hcid": "438682"}, {"opf_isbns": [], "colophon_isbns": ["9780307781925"]},
+                 isbn_map={"9780307781925": _book("438682", "The Rise of Endymion")},
+                 by_id={"438682": _book("438682", "The Rise of Endymion")})
+        self.assertEqual(r["verdict"], verify.MATCH)
+        self.assertEqual(r["source"], "isbn-id")
+
     def test_unverifiable_isbn_unresolved_no_title(self):
         # ISBN doesn't resolve and the file has no title to adjudicate on → held, no LLM
         r = _run({"hcid": "1"}, {"opf_isbns": ["nope"]}, isbn_map={})

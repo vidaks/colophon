@@ -24,9 +24,12 @@ STUCK_AFTER = int(os.environ.get("COLOPHON_ENRICH_STUCK_AFTER", "6"))
 
 
 def run_enrich(g, store, apply=False, stuck_after=STUCK_AFTER):
-    """Sweep once: record observations, drop the stuck, refresh the rest."""
+    """Sweep once: record observations on apply, drop the stuck, refresh the rest."""
     unseeded = unseeded_ids()
-    stuck = set(store.enrich_observe(unseeded, stuck_after))
+    if apply:
+        stuck = set(store.enrich_observe(unseeded, stuck_after))
+    else:
+        stuck = set(store.enrich_stuck_ids()) & set(unseeded)
     active = [b for b in unseeded if b not in stuck]
     submitted = False
     if apply and active:

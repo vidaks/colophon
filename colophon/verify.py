@@ -10,7 +10,7 @@ book and compared against the requested work. Files without a resolvable ISBN fa
 back to language model comparison using extracted title, author, and copyright text.
 Matches below confidence thresholds are marked unverifiable.
 """
-from . import epub, hardcover, matcher
+from . import epub, hardcover, languages, matcher
 
 MATCH = "match"
 MISMATCH = "mismatch"
@@ -71,7 +71,14 @@ def verify(requested, file_path):
                        "no embedded signals (non-EPUB or unreadable file)",
                        source="no-file-signal")
 
-    isbns = sig.get("opf_isbns") or []
+    allowed = languages.allowed_languages()
+    prose_lang = sig.get("prose_language")
+    if allowed and prose_lang and not languages.is_allowed(prose_lang, allowed):
+        return _result(MISMATCH, 0.96,
+                       f"book prose language {prose_lang!r} is not in allowed languages",
+                       source="disallowed-language", detected_language=prose_lang)
+
+    isbns = list(dict.fromkeys((sig.get("opf_isbns") or []) + (sig.get("colophon_isbns") or [])))
     req_hcid = str(requested["hcid"]) if requested.get("hcid") else None
     req_title = requested.get("title")
 

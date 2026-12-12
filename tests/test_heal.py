@@ -63,7 +63,7 @@ class RevertCoversFailedWrites(unittest.TestCase):
     def test_failed_heal_row_is_reverted(self):
         store = Store(path=os.path.join(tempfile.mkdtemp(), "t.db"))
         g = FakeG()
-        g.put_metadata = lambda bid, meta: g.puts.append((bid, meta))
+        g.put_metadata = lambda bid, meta, **kw: g.puts.append((bid, meta))
         with mock.patch.object(heal, "snapshot", return_value=BEFORE), \
              mock.patch.object(heal, "wait_for_change", return_value=dict(BEFORE)):
             with self.assertRaises(heal.ConvergenceError):
@@ -81,6 +81,20 @@ class RevertCoversFailedWrites(unittest.TestCase):
             heal.heal_book(FakeG(), store, "run-t", 5, TARGET, dry_run=True)
         _, results = heal.revert_run(FakeG(), store, "run-t", dry_run=True)
         self.assertEqual(results, [])
+
+
+class PutMetadataReplaceMode(unittest.TestCase):
+    def test_put_metadata_defaults_to_replace_when_provided(self):
+        from colophon.grimmory import Grimmory
+        g = Grimmory.__new__(Grimmory)
+        calls = []
+        g._call = lambda method, path, body=None: (calls.append((method, path, body)) or (200, "{}"))
+        g.put_series(10, series_name="Dune", series_number=1)
+        self.assertEqual(len(calls), 1)
+        method, path, body = calls[0]
+        self.assertEqual(method, "PUT")
+        self.assertIn("replaceMode=REPLACE_WHEN_PROVIDED", path)
+        self.assertEqual(body["metadata"], {"seriesName": "Dune", "seriesNumber": 1.0})
 
 
 if __name__ == "__main__":

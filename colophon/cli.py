@@ -186,6 +186,24 @@ def cmd_resolve(args, g, store):
     return 0
 
 
+def cmd_dedup(args, g, store):
+    from .dedup import render, run as dedup_run
+    try:
+        res = dedup_run(g=g, store=store, apply=args.apply)
+    except PreconditionError as e:
+        print(e)
+        return 2
+    report = render(res)
+    path = os.path.join(_reports_dir(), f"dedup-{time.strftime('%Y%m%dT%H%M%S')}.md")
+    with open(path, "w") as f:
+        f.write(report)
+    print(report)
+    print(f"\n(report written to {path})")
+    if res.get("blocked_reason"):
+        return 2
+    return 0 if not res["errors"] else 1
+
+
 def cmd_series_audit(args, g, store):
     from .series_audit import render, run as series_run
     try:
@@ -322,6 +340,15 @@ def main(argv=None):
     rs.add_argument("--min-conf", type=float, default=0.9, help="minimum match confidence required to apply changes")
     rs.add_argument("--force", action="store_true", help="retry books on the unresolvable skip list")
     rs.add_argument("--clear-skips", action="store_true", help="clear all unresolvable skip list entries and exit")
+    dd = sub.add_parser(
+        "dedup",
+        help="detect and optionally remove duplicate copies (dry-run unless --apply + COLOPHON_ALLOW_DELETE=1)",
+    )
+    dd.add_argument(
+        "--apply",
+        action="store_true",
+        help="delete redundant copies via the server API (requires COLOPHON_ALLOW_DELETE=1)",
+    )
     sn = sub.add_parser(
         "series-audit",
         help="audit series names and volume numbers against Hardcover (read-only unless --apply)",
@@ -380,7 +407,8 @@ def main(argv=None):
         "log": (cmd_log, "s"), "revert": (cmd_revert, "gs"),
         "backfill": (cmd_backfill, "gs"), "enrich": (cmd_enrich, "gs"),
         "audit": (cmd_audit, ""), "resolve": (cmd_resolve, "gs"),
-        "series-audit": (cmd_series_audit, "gs"), "oversight": (cmd_oversight, "s"),
+        "series-audit": (cmd_series_audit, "gs"), "dedup": (cmd_dedup, "gs"),
+        "oversight": (cmd_oversight, "s"),
         "maintain": (cmd_maintain, "gs"), "verify": (cmd_verify, ""),
     }[args.cmd]
     g = Grimmory() if "g" in needs else None

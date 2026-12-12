@@ -93,12 +93,13 @@ class Grimmory:
         details = {"moveFilesToLibraryPattern": move, "saveToOriginalFile.anyFormatEnabled": save}
         return (move is False and save is False), details
 
-    def put_metadata(self, book_id, metadata, replace_mode="REPLACE_ALL"):
-        """Low-level metadata PUT. clearFlags:{} is required — a null clearFlags
-        NPEs server-side (MetadataChangeDetector.shouldClear)."""
+    def put_metadata(self, book_id, metadata, replace_mode="REPLACE_WHEN_PROVIDED", clear_flags=None):
+        """Low-level metadata PUT. REPLACE_WHEN_PROVIDED updates only provided fields
+        plus clearFlags so omitted fields, authors, categories, moods, and tags are
+        preserved. clearFlags:{} is required — a null clearFlags NPEs server-side."""
         st, resp = self._call(
             "PUT", f"/books/{int(book_id)}/metadata?replaceMode={replace_mode}&mergeCategories=false",
-            {"metadata": metadata, "clearFlags": {}},
+            {"metadata": metadata, "clearFlags": clear_flags or {}},
         )
         if st != 200:
             raise GrimmoryError(f"PUT metadata returned {st}: {resp[:200]}")
@@ -117,7 +118,24 @@ class Grimmory:
             meta["hardcoverId"] = slug
             meta["hardcoverIdLocked"] = True
         if not meta:
-            raise GrimmoryError("put_identity needs at least an isbn")
+            raise GrimmoryError("put_identity needs an isbn or hcid")
+        return self.put_metadata(book_id, meta)
+
+    def put_series(self, book_id, series_name=None, series_number=None, clear_series=False):
+        """Update or clear series fields directly via REST metadata PUT."""
+        if clear_series:
+            return self.put_metadata(
+                book_id,
+                {},
+                clear_flags={"seriesName": True, "seriesNumber": True, "seriesTotal": True},
+            )
+        meta = {}
+        if series_name is not None:
+            meta["seriesName"] = series_name
+        if series_number is not None:
+            meta["seriesNumber"] = float(series_number)
+        if not meta:
+            raise GrimmoryError("put_series needs series_name, series_number, or clear_series=True")
         return self.put_metadata(book_id, meta)
 
     def refresh(self, book_ids, refresh_covers=True, replace_mode="REPLACE_ALL"):
@@ -154,6 +172,16 @@ class Grimmory:
             raise GrimmoryError(f"DELETE /books?ids={ids} returned {st}: {resp[:200]}")
         return resp
 
+    def delete_book_file(self, book_id, file_id):
+        """Delete one secondary file attached to a book (requires COLOPHON_ALLOW_DELETE=1)."""
+        if os.environ.get("COLOPHON_ALLOW_DELETE") != "1":
+            raise GrimmoryError(
+                "delete_book_file refused — set COLOPHON_ALLOW_DELETE=1 to enable")
+        st, resp = self._call("DELETE", f"/books/{int(book_id)}/files/{int(file_id)}", None)
+        if st not in (200, 204):
+            raise GrimmoryError(f"DELETE /books/{book_id}/files/{file_id} returned {st}: {resp[:200]}")
+        return resp
+
 
 # --- read-only snapshot ------------------------------------------------------
 SNAPSHOT_COLS = [
@@ -161,6 +189,7 @@ SNAPSHOT_COLS = [
     "isbn_13", "isbn_10", "hardcover_book_id", "hardcover_id", "page_count",
     "language", "cover_updated_on",
     "isbn_13_locked", "hardcover_book_id_locked", "hardcover_id_locked",
+    "series_name_locked", "series_number_locked",
 ]
 
 
@@ -296,7 +325,8 @@ _ALL_BOOKS = (
 _SERIES_BOOKS = (
     "SELECT bm.book_id, IFNULL(bm.title,''), IFNULL(bm.hardcover_book_id,''), "
     "IFNULL(bm.series_name,''), IFNULL(bm.series_number,''), IFNULL(bm.isbn_13,''), "
-    "IFNULL(bm.series_number_locked,0), IFNULL(bm.series_name_locked,0) "
+    "IFNULL(bm.series_number_locked,0), IFNULL(bm.series_name_locked,0), "
+    "IFNULL(bm.isbn_13_locked,0) "
     "FROM book_metadata bm JOIN book b ON b.id=bm.book_id "
     "WHERE (b.deleted IS NULL OR b.deleted=0) "
     "AND bm.series_name IS NOT NULL AND bm.series_name<>'';"
@@ -304,7 +334,7 @@ _SERIES_BOOKS = (
 
 _UNGROUPED = (
     "SELECT bm.book_id, IFNULL(bm.title,''), IFNULL(bm.hardcover_book_id,''), "
-    "IFNULL(bm.isbn_13,''), IFNULL(bm.series_name_locked,0) "
+    "IFNULL(bm.isbn_13,''), IFNULL(bm.series_name_locked,0), IFNULL(bm.isbn_13_locked,0) "
     "FROM book_metadata bm JOIN book b ON b.id=bm.book_id "
     "WHERE (b.deleted IS NULL OR b.deleted=0) "
     "AND bm.hardcover_book_id IS NOT NULL AND bm.hardcover_book_id<>'' "
@@ -313,6 +343,23 @@ _UNGROUPED = (
     # RAND() so a residual set of stuck/standalone ungrouped books can't permanently
     # monopolise the per-run cap and starve newly-ungrouped books of a survey slot.
     "ORDER BY RAND() LIMIT {limit};"
+)
+
+_DEDUP_INVENTORY = (
+    "SELECT bm.book_id, IFNULL(bm.title,''), IFNULL(bm.isbn_13,''), "
+    "IFNULL(bm.hardcover_book_id,''), IFNULL(bm.series_name,''), "
+    "IFNULL(bm.series_number,''), "
+    "IFNULL((SELECT GROUP_CONCAT(a.name ORDER BY m.sort_order SEPARATOR ', ') "
+    "  FROM book_metadata_author_mapping m JOIN author a ON a.id=m.author_id WHERE m.book_id=bm.book_id),''), "
+    "IFNULL((SELECT MAX(f.file_size_kb) FROM book_file f WHERE f.book_id=bm.book_id),0), "
+    "IFNULL(DATE(b.added_on),''), "
+    "IFNULL((SELECT GROUP_CONCAT(f.file_name ORDER BY f.id SEPARATOR '|') "
+    "  FROM book_file f WHERE f.book_id=bm.book_id),''), "
+    "(EXISTS(SELECT 1 FROM user_book_progress p WHERE p.book_id=bm.book_id "
+    "  AND p.read_status IS NOT NULL AND p.read_status<>'UNREAD') "
+    " OR EXISTS(SELECT 1 FROM annotations an WHERE an.book_id=bm.book_id)) "
+    "FROM book_metadata bm JOIN book b ON b.id=bm.book_id "
+    "WHERE b.deleted IS NULL OR b.deleted=0;"
 )
 
 
@@ -350,7 +397,8 @@ def series_books():
             continue
         rows.append({"book_id": int(c[0]), "title": c[1], "hcid": c[2].strip(),
                      "series_name": c[3], "series_number": c[4].strip(),
-                     "isbn": c[5].strip(), "num_locked": c[6] == "1", "name_locked": c[7] == "1"})
+                     "isbn": c[5].strip(), "num_locked": c[6] == "1", "name_locked": c[7] == "1",
+                     "isbn_locked": (c[8] == "1") if len(c) > 8 else False})
     return rows
 
 
@@ -366,7 +414,26 @@ def ungrouped_candidates(limit):
             continue
         rows.append({"book_id": int(c[0]), "title": c[1], "hcid": c[2].strip(),
                      "series_name": "", "series_number": "", "isbn": c[3].strip(),
-                     "num_locked": False, "name_locked": c[4] == "1"})
+                     "num_locked": False, "name_locked": c[4] == "1",
+                     "isbn_locked": (c[5] == "1") if len(c) > 5 else False})
+    return rows
+
+
+def dedup_inventory():
+    """All live books with files and user-progress flags for duplicate ranking."""
+    rows = []
+    for line in _db(_DEDUP_INVENTORY).splitlines():
+        c = line.split("\t")
+        if len(c) < 11:
+            continue
+        file_names = [f for f in c[9].split("|") if f]
+        formats = [os.path.splitext(f)[1].lstrip(".").lower() for f in file_names]
+        rows.append({
+            "book_id": int(c[0]), "title": c[1], "isbn": c[2].strip(),
+            "hcid": c[3].strip(), "series_name": c[4], "series_number": c[5].strip(),
+            "authors": c[6], "kb": int(c[7] or 0), "added": c[8],
+            "file_names": file_names, "formats": formats, "has_progress": c[10] == "1",
+        })
     return rows
 
 

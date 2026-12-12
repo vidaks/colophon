@@ -23,8 +23,8 @@ Fixing these issues by editing individual text fields by hand takes time and eas
 - **Backfill:** Finds books that already have a Hardcover ID but lack a valid ISBN. It fetches the canonical ISBN, locks the record, and triggers a refresh.
 - **Enrich:** Triggers initial metadata lookups for newly imported books that lack a provider ID. Books that fail to match after several attempts are marked as stuck and listed in a summary report for manual review.
 - **Resolve:** Identifies books where the local title disagrees with the current provider match. Colophon searches Hardcover for candidates and can use a language model (such as Claude Haiku) to select the correct edition from the returned results. Updates only apply when the match meets a high confidence threshold.
-- **Series audit:** Compares series titles and volume numbers against Hardcover series data. It corrects missing volume numbers, fixes mismatched numbers, and assigns ungrouped books to their series.
-- **Duplicate audit:** Finds potential duplicate books in the library and highlights a recommended copy to keep based on file size and import date. Colophon only reports duplicates; it never deletes or merges records automatically.
+- **Series audit:** Compares series titles and volume numbers against Hardcover series data. It corrects missing or mismatched volume numbers, converges unlocked variant and alternate series names directly, clears bogus series on standalones, and refreshes stalled locked records.
+- **Duplicate cleanup (`dedup`):** Groups duplicate copies across formats and editions, keeps the copy with active reading progress or the best format and largest file size, and deletes redundant copies via the REST API only when run with `--apply` and `COLOPHON_ALLOW_DELETE=1`.
 - **Oversight:** Inspects the changelog weekly to detect repeated updates to the same book or elevated error rates. It sends an email notification only if an issue requires attention.
 
 ## How it works
@@ -75,6 +75,8 @@ Copy `.env.example` to `.env` and configure the settings for your environment:
 | `COLOPHON_BOOKS_ROOT` | Host path to the ebook library. When set, `resolve` can inspect local EPUB files for metadata if online matching confidence is low |
 | `COLOPHON_BOOKSTORE_URL` | Public web address of the book server. Used to generate links to books in summary reports |
 | `COLOPHON_ENRICH_STUCK_AFTER` | Number of failed match attempts before marking an import as stuck (default: `6`) |
+| `COLOPHON_ALLOWED_LANGUAGES` | Comma-separated ISO language codes allowed by `verify` prose detection and preferred for Hardcover editions |
+| `COLOPHON_ALLOW_DELETE` | Set to `1` to enable `dedup --apply` and `grimmory.delete_books()` (disabled by default) |
 | `SMTP_*`, `OVERSIGHT_TO` | SMTP server settings and recipient address for status emails |
 
 ## Usage

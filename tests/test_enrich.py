@@ -69,6 +69,10 @@ class RunEnrich(unittest.TestCase):
         self.assertEqual(res["active"], [1, 2, 3])
         self.assertFalse(res["submitted"])
         self.assertEqual(g.refreshed, [])
+        # Dry-run must not mutate enrich_state in SQLite.
+        self.assertEqual(self.store.enrich_stuck_ids(), [])
+        res2 = enrich.run_enrich(g, self.store, apply=False, stuck_after=1)
+        self.assertEqual(res2["stuck"], [])
 
     def test_apply_refreshes_active_and_excludes_stuck(self):
         self.store.enrich_observe([1, 2], stuck_after=2)

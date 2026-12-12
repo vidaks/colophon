@@ -9,14 +9,15 @@ import shlex
 import subprocess
 import time
 
-from . import backfill, grimmory, series_audit
+from . import backfill, dedup, grimmory, series_audit
 from .heal import assert_preconditions
 from .resolver import run_resolve
 
 
 def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
     res = {"ts": time.strftime("%Y-%m-%d %H:%M"), "apply": apply, "ok": True,
-           "aborted": False, "backfill": None, "resolve": None, "series": None, "errors": []}
+           "aborted": False, "backfill": None, "resolve": None, "dedup": None,
+           "series": None, "errors": []}
     if apply:
         try:
             assert_preconditions(g)
@@ -39,6 +40,16 @@ def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
     except Exception as e:  # noqa: BLE001
         res["ok"] = False
         res["errors"].append(f"resolve: {str(e)[:200]}")
+    # Dedup: remove redundant duplicate copies (preserving progress and most complete
+    # file) before series_audit so losers don't linger in dup-overlap.
+    if not apply or dedup.allow_delete_enabled():
+        try:
+            res["dedup"] = dedup.run(g=g, store=store, apply=apply)
+            if res["dedup"]["errors"]:
+                res["ok"] = False
+        except Exception as e:  # noqa: BLE001
+            res["ok"] = False
+            res["errors"].append(f"dedup: {str(e)[:200]}")
     # Series: numbering + grouping. Auto-heals clean number-mismatch/number-missing
     # and the ungrouped series-name-missing cases; series-mismatch stays for resolve.
     try:
@@ -92,7 +103,8 @@ def _healed_count(res):
     rs = sum(1 for p in (res["resolve"] or {}).get("proposals", []) if p.get("applied"))
     series = res.get("series") or {}
     sa = series.get("healed", 0) + series.get("regrouped", 0)
-    return bf + rs + sa
+    dd = len((res.get("dedup") or {}).get("deleted", []))
+    return bf + rs + sa + dd
 
 
 def is_noteworthy(res):
@@ -174,6 +186,14 @@ def render_summary(res):
     else:
         L.append("Resolve: did not run")
 
+    dd = res.get("dedup")
+    if dd is not None:
+        L.append(f"Dedup (redundant copies): {dd['total']} scanned · "
+                 f"{len(dd['groups'])} group(s) · {len(dd['deleted'])} deleted · "
+                 f"{dd['protected']} protected · {len(dd['errors'])} errors")
+        for d in dd["deleted"]:
+            L.append(f"  - deleted book {d['book_id']} {d['title']!r} (kept {d['kept_book_id']})")
+
     sa = res.get("series")
     if sa:
         cats = sa["categories"]
@@ -182,7 +202,8 @@ def render_summary(res):
                  f"({sa.get('cached', 0)} cached) · {sa['healed']} healed · "
                  f"{sa.get('regrouped', 0)} regrouped · {smis} series-mismatch → resolver · {sa['errors']} errors"
                  + ("  ABORTED (circuit-breaker)" if sa.get("errors", 0) >= series_audit.ABORT_ERRORS else ""))
-        for k in ("number-mismatch", "number-missing", "series-name-missing", "series-name-variant"):
+        for k in ("stale-refresh", "series-bogus", "number-mismatch", "number-missing",
+                  "series-name-missing", "series-name-variant"):
             for rec in cats.get(k, []):
                 if rec.get("applied"):
                     b = rec["book"]

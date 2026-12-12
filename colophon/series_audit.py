@@ -44,7 +44,7 @@ import time
 from collections import defaultdict
 
 from . import audit, grimmory, hardcover, matcher
-from .heal import assert_preconditions, heal_book
+from .heal import assert_preconditions, heal_book, heal_series
 
 ABORT_ERRORS = 3
 # Per-run cap on the ungrouped (null series_name) survey. Sized to cover the whole
@@ -53,9 +53,11 @@ ABORT_ERRORS = 3
 # ever grows past it. A verdict cache for known-standalone books would avoid the
 # nightly re-lookup of the genuine-standalone tail — deferred until it matters.
 UNGROUPED_LIMIT = 250
-# Fix marker: re-derive the series via a plain REPLACE_MISSING refresh of the book's
-# existing identity (no ISBN swap), for ungrouped books we can't or needn't re-ISBN.
+# Fix markers for non-ISBN-swap repairs.
 REFRESH_MISSING = "refresh-missing"
+REFRESH_ALL = "refresh-all"
+DIRECT_SERIES = "direct-series"
+CLEAR_SERIES = "clear-series"
 
 # Verdict cache: settled (non-actionable) verdicts are cached so the sweep stops
 # re-querying Hardcover for unchanged books — which is what lets the schedule run
@@ -143,31 +145,41 @@ def _rename_target(b):
     return (hc_series or "").strip() or None
 
 
-def audit_one(b, hcid_counts):
-    """Return (category, reason, fix|None). fix = (isbn, hcid) to heal, when applicable."""
+def audit_one(b, hcid_counts, hcid_titles=None):
+    """Return (category, reason, fix|None). fix = (isbn, hcid) or tagged tuple."""
     hcid = b["hcid"]
     if not hcid:
         return "no-hcid", "in a series but no Hardcover id", None
     if hcid_counts.get(hcid, 0) > 1:
-        return "dup-overlap", f"hcid {hcid} shared with another owned book (duplicate)", None
+        peers = (hcid_titles or {}).get(hcid) or []
+        if not peers or all(matcher._title_match(b["title"], t) for t in peers):
+            return "dup-overlap", f"hcid {hcid} shared with another owned book (duplicate)", None
     cand = audit._book_by_id(hcid)
     if isinstance(cand, tuple):
         return "error", f"hardcover lookup failed: {cand[1][:50]}", None
     if not cand:
         return "series-mismatch", f"hcid {hcid} not found in Hardcover", None
+    if hcid_counts.get(hcid, 0) > 1:
+        if cand.get("title") and not matcher._title_match(b["title"], cand["title"]):
+            return ("series-mismatch",
+                    f"shared hcid {hcid} ({cand['title']!r}) disagrees with title {b['title']!r} (resolver)",
+                    None)
+        return "dup-overlap", f"hcid {hcid} shared with another owned book (duplicate)", None
+    if b.get("isbn_locked") and cand.get("title") and not matcher._title_match(b["title"], cand["title"]):
+        return ("stale-refresh",
+                f"locked identity {hcid} title {b['title']!r} != {cand['title']!r} — refresh",
+                (REFRESH_ALL, hcid))
     hc_series, hc_pos = _resolve_membership(cand)
     hc_isbn = cand.get("isbn")
     if not b["series_name"]:
         if not hc_series:
             return "no-series", "standalone — no series in grimmory or Hardcover", None
-        # Every fix below writes on the assumption the hcid is right; require the book
-        # TITLE to corroborate it (near-exact) before deriving anything from it.
+        if b.get("name_locked"):
+            return "series-name-missing", f"ungrouped from {hc_series!r} (series_name LOCKED — manual)", None
         if not (cand.get("title") and matcher._title_match_strict(b["title"], cand["title"])):
             return ("series-mismatch",
                     f"ungrouped, but title {b['title']!r} does not corroborate hcid "
                     f"{cand.get('title')!r} — identity suspect (resolver)", None)
-        if b.get("name_locked"):
-            return "series-name-missing", f"ungrouped from {hc_series!r} (series_name LOCKED — manual)", None
         if not hc_isbn:
             return ("series-name-missing",
                     f"ungrouped from {hc_series!r} — no canonical ISBN; refresh to re-derive",
@@ -178,47 +190,46 @@ def audit_one(b, hcid_counts):
                     (REFRESH_MISSING, hcid))
         pos = "" if hc_pos is None else f" #{float(hc_pos):g}"
         return "series-name-missing", f"ungrouped → series {hc_series!r}{pos}", (hc_isbn, hcid)
-    if hc_series and not matcher._title_match(b["series_name"], hc_series):
-        # grimmory's series disagrees with the FEATURED series. First: is grimmory's
-        # series nonetheless a real membership of this book — a valid alternate grouping
-        # the user may have chosen (a Human Division episode kept under "Old Man's War")?
-        # If so, accept it; never move it to featured. If the stored name only NORMALIZES
-        # to a real series but isn't it verbatim (a stray "[" or other junk), it can't be
-        # auto-fixed without moving the book, so surface it for a manual fix / re-download.
-        member = _matching_membership(cand, b["series_name"])
-        if member:
-            clean = (member.get("series") or "").strip()
-            if b["series_name"].strip() == clean:
-                return "alt-series", f"valid alternate series {clean!r} (featured is {hc_series!r}) — accepted", None
-            return ("manual",
-                    f"series name {b['series_name']!r} is a corrupt form of {clean!r} — fix in grimmory or re-download",
-                    None)
-        # Not a real series for this book. If the book TITLE corroborates the hcid
-        # (near-exact — a loose match blesses "Foundation" carrying "Foundation and
-        # Empire"), it's a stale/variant name — heal to canonical so grimmory re-derives
-        # the right one. Otherwise the hcid itself is suspect (a real mis-seed): leave
-        # it for the resolver, which validates the identity against candidates before lock.
+    if not hc_series:
         if not (cand.get("title") and matcher._title_match_strict(b["title"], cand["title"])):
             return ("series-mismatch",
-                    f"grimmory series {b['series_name']!r} != hcid series {hc_series!r} "
+                    f"grimmory series {b['series_name']!r}, Hardcover standalone {cand.get('title')!r} "
+                    f"does not corroborate title (resolver)",
+                    None)
+        if b.get("name_locked"):
+            return "alt-series", f"locked manual series {b['series_name']!r} (standalone in Hardcover)", None
+        return ("series-bogus",
+                f"standalone in Hardcover — clear bogus series {b['series_name']!r}",
+                (CLEAR_SERIES, None, None))
+    clean_hc = hc_series.strip()
+    if b["series_name"].strip() != clean_hc:
+        member = _matching_membership(cand, b["series_name"])
+        if b.get("name_locked"):
+            if member and b["series_name"].strip() == (member.get("series") or "").strip():
+                return "alt-series", f"locked alternate series {b['series_name'].strip()!r} (featured is {clean_hc!r}) — accepted", None
+            return "series-name-variant", f"variant name {b['series_name']!r} → {clean_hc!r} (series_name LOCKED — manual)", None
+        if member and cand.get("title") and matcher._title_match(b["title"], cand["title"]):
+            target_pos = hc_pos if not b.get("num_locked") else None
+            return ("series-name-variant",
+                    f"converge unlocked series {b['series_name']!r} → featured {clean_hc!r}",
+                    (DIRECT_SERIES, clean_hc, target_pos))
+        if not (cand.get("title") and matcher._title_match_strict(b["title"], cand["title"])):
+            return ("series-mismatch",
+                    f"grimmory series {b['series_name']!r} != hcid series {clean_hc!r} "
                     f"and title does not corroborate the hcid → mis-seed (resolver)",
                     None)
-        if b["name_locked"]:
-            return "series-name-variant", f"variant name {b['series_name']!r} → {hc_series!r} (series_name LOCKED — manual)", None
-        if not hc_isbn:
-            return "series-name-variant", f"variant name {b['series_name']!r} → {hc_series!r} — no canonical ISBN to heal", None
-        if _isbn_digits(b["isbn"]) == _isbn_digits(hc_isbn):
+        if hc_isbn and _isbn_digits(b["isbn"]) != _isbn_digits(hc_isbn) and not b.get("isbn_locked"):
             return ("series-name-variant",
-                    f"variant name {b['series_name']!r} → {hc_series!r}; already on canonical ISBN (leave)",
-                    None)
+                    f"grimmory series {b['series_name']!r} → {clean_hc!r} (title matches hcid)",
+                    (hc_isbn, hcid))
+        target_pos = hc_pos if not b.get("num_locked") else None
         return ("series-name-variant",
-                f"grimmory series {b['series_name']!r} → {hc_series!r} (title matches hcid)",
-                (hc_isbn, hcid))
+                f"grimmory series {b['series_name']!r} → {clean_hc!r} (direct metadata update)",
+                (DIRECT_SERIES, clean_hc, target_pos))
     if hc_pos is None:
         return "no-position", "Hardcover has no series position for this id", None
     gn = _as_float(b["series_number"])
     hp = float(hc_pos)
-    fix = (hc_isbn, hcid) if hc_isbn else None
     if gn is None:
         cat = "number-missing"
         reason = f"grimmory number missing; Hardcover position {hp:g}"
@@ -228,18 +239,12 @@ def audit_one(b, hcid_counts):
     else:
         return "number-ok", f"position {hp:g}", None
     if b["num_locked"]:
-        reason += " (series_number LOCKED — heal won't override; manual)"
-        fix = None
-    elif not hc_isbn:
-        reason += " (no canonical ISBN in Hardcover — can't heal)"
-    elif not (cand.get("title") and matcher._title_match_strict(b["title"], cand["title"])):
-        # The commonest mis-seed is the wrong VOLUME of the right series — same series
-        # name, different number. That is exactly a number-mismatch whose hcid title is
-        # a sibling title; healing it would lock the wrong book. Withhold the fix; the
-        # book stands in the nightly report until adjudicated (resolve --book <id>).
-        reason += f" (title does not corroborate hcid {cand.get('title')!r} — not auto-healed)"
-        fix = None
-    return cat, reason, fix
+        return cat, reason + " (series_number LOCKED — heal won't override; manual)", None
+    if not (cand.get("title") and matcher._title_match_strict(b["title"], cand["title"])):
+        return cat, reason + f" (title does not corroborate hcid {cand.get('title')!r} — not auto-healed)", None
+    if hc_isbn and _isbn_digits(b["isbn"]) != _isbn_digits(hc_isbn) and not b.get("isbn_locked"):
+        return cat, reason, (hc_isbn, hcid)
+    return cat, reason + " (direct metadata update)", (DIRECT_SERIES, clean_hc, hp)
 
 
 def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force=False):
@@ -250,9 +255,11 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
     ug_cap = ungrouped_limit if ungrouped_limit is not None else (limit or UNGROUPED_LIMIT)
     books += grimmory.ungrouped_candidates(ug_cap)
     hcid_counts = defaultdict(int)
+    hcid_titles = defaultdict(list)
     for b in books:
         if b["hcid"]:
             hcid_counts[b["hcid"]] += 1
+            hcid_titles[b["hcid"]].append(b["title"])
     if apply:
         assert_preconditions(g)
     run_id = (store.new_run_id() + "-seriesnum") if (apply and store) else None
@@ -263,7 +270,8 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
     now = time.time()
     cats = defaultdict(list)
     healed, regrouped, errors, cached_hits = 0, 0, 0, 0
-    regroup = []  # (rec, book_id) — re-derived together via one batched refresh
+    regroup = []       # (rec, book_id) — REPLACE_MISSING batch
+    refresh_all = []   # (rec, book_id) — REPLACE_ALL batch for stalled locked refreshes
     for b in sorted(books, key=lambda x: (x["series_name"], _as_float(x["series_number"]) or 0)):
         fp = _fingerprint(b)
         hit = verdict_cache.get(b["book_id"])
@@ -275,10 +283,28 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
                                  "fix": None, "applied": False, "cached": True})
             cached_hits += 1
             continue
-        cat, reason, fix = audit_one(b, hcid_counts)
+        cat, reason, fix = audit_one(b, hcid_counts, hcid_titles)
         rec = {"book": b, "reason": reason, "fix": fix, "applied": False}
         if apply and fix and fix[0] == REFRESH_MISSING:
             regroup.append((rec, b["book_id"]))
+        elif apply and fix and fix[0] == REFRESH_ALL:
+            refresh_all.append((rec, b["book_id"]))
+        elif apply and fix and fix[0] in (DIRECT_SERIES, CLEAR_SERIES):
+            try:
+                if fix[0] == CLEAR_SERIES:
+                    heal_series(g, store, run_id, b["book_id"], clear_series=True, dry_run=False)
+                else:
+                    heal_series(g, store, run_id, b["book_id"], series_name=fix[1],
+                                series_number=fix[2], dry_run=False)
+                rec["applied"] = True
+                healed += 1
+            except Exception as e:  # noqa: BLE001 — log + circuit-break
+                rec["apply_error"] = str(e)[:100]
+                errors += 1
+                if errors >= ABORT_ERRORS:
+                    rec["aborted"] = True
+                    cats[cat].append(rec)
+                    break
         elif apply and fix and cat in ("number-mismatch", "number-missing",
                                        "series-name-missing", "series-name-variant"):
             try:
@@ -299,9 +325,6 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
             elif hit:
                 store.series_verdict_delete(b["book_id"])
         cats[cat].append(rec)
-    # One batched REPLACE_MISSING refresh re-derives the series for the ungrouped
-    # books that need no ISBN swap; grimmory throttles its own Hardcover calls, and
-    # REPLACE_MISSING fills only empty fields so it can't clobber existing metadata.
     if apply and regroup:
         try:
             g.refresh([bid for _, bid in regroup], refresh_covers=False, replace_mode="REPLACE_MISSING")
@@ -310,6 +333,16 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
             regrouped = len(regroup)
         except Exception as e:  # noqa: BLE001 — log; the heal work already happened
             for rec, _ in regroup:
+                rec["apply_error"] = str(e)[:100]
+            errors += 1
+    if apply and refresh_all:
+        try:
+            g.refresh([bid for _, bid in refresh_all], refresh_covers=True, replace_mode="REPLACE_ALL")
+            for rec, _ in refresh_all:
+                rec["applied"] = True
+            healed += len(refresh_all)
+        except Exception as e:  # noqa: BLE001
+            for rec, _ in refresh_all:
                 rec["apply_error"] = str(e)[:100]
             errors += 1
     if store:
@@ -331,10 +364,13 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
             "cached": cached_hits, "manual": manual, "apply": apply}
 
 
-_ORDER = ["manual", "number-mismatch", "number-missing", "series-name-missing", "series-name-variant",
+_ORDER = ["manual", "stale-refresh", "series-bogus", "number-mismatch", "number-missing",
+          "series-name-missing", "series-name-variant",
           "series-mismatch", "dup-overlap", "no-position", "no-series", "no-hcid", "alt-series",
           "error", "number-ok"]
 _LABEL = {"manual": "Unfixable — needs a manual fix / re-download",
+          "stale-refresh": "Stale locked title (refreshable)",
+          "series-bogus": "Bogus series on standalone (clearable)",
           "number-mismatch": "Wrong number (heal-fixable)",
           "number-missing": "Missing number (heal-fixable)",
           "series-name-missing": "Ungrouped — missing series name (heal-fixable)",

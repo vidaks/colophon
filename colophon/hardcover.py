@@ -13,6 +13,8 @@ import time
 import urllib.error
 import urllib.request
 
+from . import languages
+
 # Optional command that takes a GraphQL query on stdin and returns the JSON response,
 # so the API key need not enter this process. Unset by default — use the key instead.
 QUERY_SH = os.environ.get("COLOPHON_HARDCOVER_QUERY_CMD")
@@ -65,14 +67,30 @@ def query(graphql):
             raise
 
 
+def _select_isbn(book):
+    preferred = languages.edition_languages()
+    default_ed = book.get("default_physical_edition") or {}
+    default_isbn = default_ed.get("isbn_13")
+    default_lang = ((default_ed.get("language") or {}).get("code2") or "").strip()
+    if default_isbn and (not default_lang or languages.normalize_code(default_lang) in preferred):
+        return default_isbn
+    eds = book.get("editions") or []
+    for ed in eds:
+        isbn = ed.get("isbn_13")
+        lang = ((ed.get("language") or {}).get("code2") or "").strip()
+        if isbn and lang and languages.normalize_code(lang) in preferred:
+            return isbn
+    if default_isbn:
+        return default_isbn
+    return eds[0]["isbn_13"] if eds else None
+
+
 def book_by_id(hcid):
     """Canonical identity + signals for a Hardcover book id, or None."""
     q = (
         "query { b: books_by_pk(id: %d) { id slug title pages users_count canonical_id "
-        "default_physical_edition { isbn_13 } "
-        # order_by makes the fallback edition deterministic across runs — a convergence
-        # system must not have a target ISBN that changes with Hasura's row order.
-        "editions(where:{isbn_13:{_is_null:false}}, order_by:{id:asc}, limit:1){ isbn_13 } "
+        "default_physical_edition { isbn_13 language { code2 } } "
+        "editions(where:{isbn_13:{_is_null:false}}, order_by:{users_count:desc, id:asc}, limit:10){ isbn_13 language { code2 } } "
         "featured_book_series { position series { name } } "
         "book_series(order_by:{position:asc}){ position series { name } } "
         "contributions { author { name } } } }" % int(hcid)
@@ -80,10 +98,7 @@ def book_by_id(hcid):
     b = query(q).get("b")
     if not b:
         return None
-    isbn = (b.get("default_physical_edition") or {}).get("isbn_13")
-    if not isbn:
-        eds = b.get("editions") or []
-        isbn = eds[0]["isbn_13"] if eds else None
+    isbn = _select_isbn(b)
     bs = b.get("book_series") or []
     feat = b.get("featured_book_series")
     authors = [c["author"]["name"] for c in (b.get("contributions") or []) if c.get("author")]

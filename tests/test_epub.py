@@ -88,6 +88,12 @@ class Inspect(unittest.TestCase):
                                      with_copyright=False))
         self.assertEqual(r["colophon_text"], "")
 
+    def test_colophon_isbns_extracted_separately(self):
+        r = epub.inspect(self._epub([
+            '<dc:identifier>urn:uuid:17ecd1a7-81f1-4703-adb6-0b02375770c4</dc:identifier>']))
+        self.assertEqual(r["opf_isbns"], [])
+        self.assertEqual(r["colophon_isbns"], ["9780765375865"])
+
     def test_malformed_file_returns_none(self):
         p = os.path.join(self.dir, "bad.epub")
         with open(p, "w") as f:

@@ -18,7 +18,7 @@ from collections import defaultdict
 from email.message import EmailMessage
 
 WINDOW_DAYS = 7
-WRITE_ACTIONS = ("heal", "backfill-heal")   # real metadata writes (vs flags/skips)
+WRITE_ACTIONS = ("heal", "heal-series", "backfill-heal")   # real metadata writes (vs flags/skips)
 ERR_RATE_DRIFT = 0.34                        # sustained failure fraction → DRIFT
 ERR_MIN_VOL = 5                              # min volume for error-rate to mean anything
 # Oscillation is only active drift while it is still happening. A book still

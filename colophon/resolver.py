@@ -8,10 +8,41 @@ hallucinations.
 """
 import json
 import os
+import re
 import time
 
 from . import anthropic, audit, epub, grimmory, hardcover, matcher
 from .heal import assert_preconditions, heal_book
+
+_NOISE_BRACKETS = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
+
+
+def _clean_search_title(title):
+    cleaned = _NOISE_BRACKETS.sub("", title or "").strip()
+    if " - " in cleaned:
+        tail = cleaned.split(" - ", 1)[1].strip()
+        if len(tail) >= 4:
+            return tail
+    return cleaned
+
+
+def _search_candidates(title, authors):
+    queries = [f"{title} {authors}".strip()]
+    cleaned = _clean_search_title(title)
+    if cleaned and cleaned.lower() != (title or "").strip().lower():
+        queries.append(f"{cleaned} {authors}".strip())
+        queries.append(cleaned)
+    merged = {}
+    for idx, q in enumerate(queries):
+        if not q:
+            continue
+        if idx > 0 and merged and any(matcher._title_match(cleaned or title, c.get("title") or "") for c in merged.values()):
+            break
+        for c in hardcover.search(q, per_page=8):
+            hcid = str(c.get("hcid") or "")
+            if hcid and hcid not in merged:
+                merged[hcid] = c
+    return list(merged.values())
 
 AUTO_CONF = 0.9          # auto-apply re-seeds at or above this confidence
 ABORT_ERRORS = 3         # circuit-breaker
@@ -132,10 +163,12 @@ def resolve(book, file_signals=None):
     colophon text is folded into the adjudication prompt as extra evidence."""
     bid, title, authors = book["book_id"], book["title"], book.get("authors", "")
     if file_signals:
-        sc = _resolve_by_isbn(bid, title, authors, file_signals.get("opf_isbns") or [])
+        isbns = list(dict.fromkeys(
+            (file_signals.get("opf_isbns") or []) + (file_signals.get("colophon_isbns") or [])))
+        sc = _resolve_by_isbn(bid, title, authors, isbns)
         if sc:
             return sc
-    cands = hardcover.search(f"{title} {authors}".strip(), per_page=8)
+    cands = _search_candidates(title, authors)
     catalog = [{
         "id": str(c["hcid"]), "title": c["title"], "subtitle": c.get("subtitle"),
         "authors": c["authors"], "users_count": c["users_count"], "pages": c["pages"],
@@ -216,9 +249,10 @@ def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=No
                 if (p2.get("confidence") or 0) > (p.get("confidence") or 0):
                     p = p2
         if (apply and p["action"] == "propose"
-                and (p.get("confidence") or 0) >= min_conf and p.get("isbn")):
+                and (p.get("confidence") or 0) >= min_conf
+                and (p.get("isbn") or p.get("chosen_id"))):
             try:
-                heal_book(g, store, run_id, b["book_id"], p["isbn"], p["chosen_id"], p["slug"], dry_run=False)
+                heal_book(g, store, run_id, b["book_id"], p.get("isbn"), p["chosen_id"], p["slug"], dry_run=False)
                 p["applied"] = True
             except Exception as e:
                 p["applied"], p["apply_error"] = False, str(e)[:100]

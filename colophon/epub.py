@@ -9,11 +9,15 @@ import os
 import re
 import zipfile
 
+from . import languages
+
 # Keywords that mark a colophon / copyright page (front- or back-matter).
 _COLO = re.compile(r'(?i)\b(isbn|all rights reserved|first published|copyright|©|'
                    r'published by|a cip|library of congress|e-?book|edition)\b')
+_TEXT_ISBN = re.compile(r'(?i)\bisbn(?:\s*-?\s*(?:13|10))?[:\s#]*([0-9][0-9\s-]{8,17}[0-9Xx])\b')
 _MAX_COLOPHON = 4000          # ~300 tokens — the marginal cost measured for the resolve call
 _FRONT_BACK = 6              # how many leading/trailing spine items count as matter
+_MAX_PROSE_CHARS = 14000
 
 
 def _strip(html):
@@ -29,6 +33,25 @@ def _isbn10_ok(s):
     except ValueError:
         return False
     return total % 11 == 0
+
+
+def _isbn13_ok(s):
+    if len(s) != 13 or not s.isdigit() or s[:3] not in ("978", "979"):
+        return False
+    total = sum(int(c) * (1 if i % 2 == 0 else 3) for i, c in enumerate(s[:12]))
+    return (10 - (total % 10)) % 10 == int(s[12])
+
+
+def _isbns_from_text(text):
+    """Checksum-validated ISBN-13/10 printed in copyright/colophon prose."""
+    out = []
+    for raw in _TEXT_ISBN.findall(text or ""):
+        d = re.sub(r'[^0-9Xx]', '', raw)
+        if _isbn13_ok(d):
+            out.append(d)
+        elif _isbn10_ok(d):
+            out.append(d.upper())
+    return list(dict.fromkeys(out))
 
 
 def _isbns(opf):
@@ -93,11 +116,27 @@ def inspect(path):
         score = hits + (2 if (i < _FRONT_BACK or i >= n - _FRONT_BACK) else 0) + (1 if len(t) < 4000 else 0)
         if score > best_score:
             best_text, best_score, best_hits = t, score, hits
+    colophon_text = best_text[:_MAX_COLOPHON] if best_hits else ""
+    colophon_isbns = _isbns_from_text(colophon_text)
+
+    prose_chunks = []
+    prose_len = 0
+    for t in pages:
+        if len(t) > 600:
+            prose_chunks.append(t[:4000])
+            prose_len += min(len(t), 4000)
+            if prose_len >= _MAX_PROSE_CHARS:
+                break
+    prose_lang, _ = languages.detect_prose_language(" ".join(prose_chunks))
+
     return {
         "opf_isbns": _isbns(opf),
-        "colophon_text": best_text[:_MAX_COLOPHON] if best_hits else "",
+        "colophon_isbns": colophon_isbns,
+        "colophon_text": colophon_text,
         "opf_title": _dc(opf, "title"),
         "opf_author": _dc(opf, "creator"),
+        "opf_language": _dc(opf, "language"),
+        "prose_language": prose_lang,
         "publisher": _dc(opf, "publisher"),
         "year": (_dc(opf, "date") or "")[:4] or None,
     }

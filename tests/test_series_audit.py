@@ -122,10 +122,9 @@ class AuditOne(unittest.TestCase):
         self.assertEqual(cat, "number-ok")
         self.assertIsNone(fix)
 
-    def test_valid_alternate_series_is_accepted_not_moved(self):
-        # The user keeps a Human Division episode under "Old Man's War" — a real Hardcover
-        # membership, even though the featured series is the sub-series. Accept it: don't
-        # flag it, don't move it, don't surface it.
+    def test_locked_alternate_series_is_accepted_not_moved(self):
+        # A user-locked alternate Hardcover membership is preserved; an unlocked one
+        # converges to Hardcover's featured series via DIRECT_SERIES.
         _stub_lookup({"100": {
             "title": "The B-Team", "isbn": "9781466830516",
             "series": "The Human Division", "position": 1,
@@ -133,16 +132,19 @@ class AuditOne(unittest.TestCase):
             "memberships": [{"series": "The Human Division", "position": 1},
                             {"series": "Old Man's War", "position": 5.01}],
         }})
-        b = _row(title="The Human Division #1: The B-Team", series_name="Old Man's War",
-                 series_number="5", isbn="9781466830516")
-        cat, _, fix = series_audit.audit_one(b, {})
+        locked = _row(title="The Human Division #1: The B-Team", series_name="Old Man's War",
+                      series_number="5", isbn="9781466830516", name_locked=True)
+        cat, _, fix = series_audit.audit_one(locked, {})
         self.assertEqual(cat, "alt-series")
         self.assertIsNone(fix)
 
-    def test_corrupt_series_name_is_manual_not_moved(self):
-        # Same book, but the stored name carries import junk ("[Old Man's War"). It
-        # normalizes to a real series, so it's a corruption colophon can't safely fix
-        # (a refresh would move it to the featured sub-series) → surface for delete/redownload.
+        unlocked = _row(title="The Human Division #1: The B-Team", series_name="Old Man's War",
+                        series_number="5", isbn="9781466830516", name_locked=False)
+        cat2, _, fix2 = series_audit.audit_one(unlocked, {})
+        self.assertEqual(cat2, "series-name-variant")
+        self.assertEqual(fix2, (series_audit.DIRECT_SERIES, "The Human Division", 1))
+
+    def test_corrupt_series_name_heals_directly_when_unlocked_and_manual_when_locked(self):
         _stub_lookup({"100": {
             "title": "The B-Team", "isbn": "9781466830516",
             "series": "The Human Division", "position": 1,
@@ -150,15 +152,18 @@ class AuditOne(unittest.TestCase):
             "memberships": [{"series": "The Human Division", "position": 1},
                             {"series": "Old Man's War", "position": 5.01}],
         }})
-        b = _row(title="The Human Division #1: The B-Team", series_name="[Old Man's War",
-                 series_number="5", isbn="9781466830516")
-        cat, reason, fix = series_audit.audit_one(b, {})
-        self.assertEqual(cat, "manual")
-        self.assertIsNone(fix)
-        self.assertIn("re-download", reason)
-        # The digest needs a verbatim rename target: a corrupt name renames to the
-        # canonical spelling of the membership it normalizes to (not the featured series).
-        self.assertEqual(series_audit._rename_target(b), "Old Man's War")
+        unlocked = _row(title="The Human Division #1: The B-Team", series_name="[Old Man's War",
+                        series_number="5", isbn="9781466830516")
+        cat, _, fix = series_audit.audit_one(unlocked, {})
+        self.assertEqual(cat, "series-name-variant")
+        self.assertEqual(fix, (series_audit.DIRECT_SERIES, "The Human Division", 1))
+
+        locked = _row(title="The Human Division #1: The B-Team", series_name="[Old Man's War",
+                      series_number="5", isbn="9781466830516", name_locked=True)
+        cat_l, _, fix_l = series_audit.audit_one(locked, {})
+        self.assertEqual(cat_l, "series-name-variant")
+        self.assertIsNone(fix_l)
+        self.assertEqual(series_audit._rename_target(locked), "Old Man's War")
 
     def test_rename_target_variant_points_at_featured(self):
         # An unhealable variant (on canonical, title matches) renames to the FEATURED series.
@@ -185,12 +190,41 @@ class AuditOne(unittest.TestCase):
         self.assertEqual(cat, "series-name-variant")
         self.assertEqual(fix, ("9780765326355", "100"))
 
-    def test_series_name_variant_already_canonical_left(self):
+    def test_series_name_variant_already_canonical_heals_directly(self):
         _stub_lookup({"100": {"title": "The Way of Kings", "series": "The Stormlight Archive",
                               "position": 1, "isbn": "9780765326355"}})
         b = _row(title="The Way of Kings", series_name="Cosmere Saga", isbn="9780765326355")
         cat, _, fix = series_audit.audit_one(b, {})
         self.assertEqual(cat, "series-name-variant")
+        self.assertEqual(fix, (series_audit.DIRECT_SERIES, "The Stormlight Archive", 1))
+
+    def test_series_bogus_cleared_for_standalone(self):
+        _stub_lookup({"100": {"title": "Deep End", "series": None, "position": None,
+                              "isbn": "9780593550441"}})
+        b = _row(title="Deep End", series_name="Deep Foundations", series_number="2002",
+                 isbn="9780593550441")
+        cat, _, fix = series_audit.audit_one(b, {})
+        self.assertEqual(cat, "series-bogus")
+        self.assertEqual(fix, (series_audit.CLEAR_SERIES, None, None))
+
+    def test_stale_locked_title_triggers_refresh_all(self):
+        _stub_lookup({"100": {"title": "Chains of Command", "series": "Frontlines",
+                              "position": 4, "isbn": "9781503950320"}})
+        b = _row(title="Łańcuch dowodzenia", series_name="Frontlines", series_number="4",
+                 isbn="9781503950320")
+        b["isbn_locked"] = True
+        cat, _, fix = series_audit.audit_one(b, {})
+        self.assertEqual(cat, "stale-refresh")
+        self.assertEqual(fix, (series_audit.REFRESH_ALL, "100"))
+
+    def test_shared_hcid_misseed_routes_to_series_mismatch(self):
+        _stub_lookup({"470676": {"title": "Shards of Earth", "series": "The Final Architecture",
+                                 "position": 1, "isbn": "9780316705844"}})
+        b = _row(title="Salvation's Child", hcid="470676", series_name="The Final Architecture",
+                 series_number="1")
+        cat, _, fix = series_audit.audit_one(
+            b, {"470676": 2}, {"470676": ["Shards of Earth", "Salvation's Child"]})
+        self.assertEqual(cat, "series-mismatch")
         self.assertIsNone(fix)
 
     def test_series_mismatch_deferred_when_title_also_differs(self):

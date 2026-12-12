@@ -10,13 +10,14 @@ Catalogs books in the library and produces a summary report:
 
 Hardcover queries are cached in memory and rate-limited.
 """
+import os
 import re
 import time
 from collections import defaultdict
 
 from . import grimmory, hardcover, matcher
 
-RATE_SLEEP = 0.3            # be gentle on Hardcover (403s on volume)
+RATE_SLEEP = float(os.environ.get("COLOPHON_RATE_SLEEP", "1.05"))
 LOW_USERS = 50             # below this, an assigned edition is suspect
 _cache = {}                # hcid -> resolved dict | ("error", msg) | None
 
