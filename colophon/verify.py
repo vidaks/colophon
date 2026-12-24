@@ -8,6 +8,7 @@ unverifiable.
 Deterministic matching path: the file's embedded OPF ISBN is resolved to a Hardcover
 book and compared against the requested work. Files without a resolvable ISBN fall
 back to language model comparison using extracted title, author, and copyright text.
+An ISBN printed on the copyright page never proves a mismatch on its own.
 Matches below confidence thresholds are marked unverifiable.
 """
 from . import epub, hardcover, languages, matcher
@@ -61,6 +62,24 @@ def _file_book_from_isbns(isbns):
     return None, None
 
 
+def _colophon_match(sig, req_hcid):
+    """(isbn, book) when an ISBN on the colophon page is an edition of the requested work,
+    else (None, None). Such a page can also list other books' ISBNs, so a different work
+    proves nothing, and a match must not contradict the file's OPF title."""
+    isbn, book = _file_book_from_isbns(sig.get("colophon_isbns") or [])
+    if not book:
+        return None, None
+    if sig.get("opf_title") and not matcher._title_match_strict(book.get("title"), sig["opf_title"]):
+        return None, None
+    try:
+        requested = hardcover.book_by_id(req_hcid)
+    except Exception:
+        requested = None
+    if str(book.get("hcid")) == req_hcid or (requested and _same_work(book, requested)):
+        return isbn, book
+    return None, None
+
+
 def verify(requested, file_path):
     """requested: {"hcid": <id>} (primary) or {"title": ..., "authors": ...} (fallback).
     file_path: the downloaded book file. Returns a verdict dict
@@ -73,16 +92,17 @@ def verify(requested, file_path):
 
     allowed = languages.allowed_languages()
     prose_lang = sig.get("prose_language")
-    if allowed and prose_lang and not languages.is_allowed(prose_lang, allowed):
+    if allowed and prose_lang and not languages.prose_allowed(prose_lang, allowed):
         return _result(MISMATCH, 0.96,
                        f"book prose language {prose_lang!r} is not in allowed languages",
                        source="disallowed-language", detected_language=prose_lang)
 
-    isbns = list(dict.fromkeys((sig.get("opf_isbns") or []) + (sig.get("colophon_isbns") or [])))
     req_hcid = str(requested["hcid"]) if requested.get("hcid") else None
     req_title = requested.get("title")
 
-    isbn, file_book = _file_book_from_isbns(isbns)
+    isbn, file_book = _file_book_from_isbns(sig.get("opf_isbns") or [])
+    if not file_book and req_hcid:
+        isbn, file_book = _colophon_match(sig, req_hcid)
 
     # --- Deterministic path: the file's embedded ISBN resolves to a Hardcover work ---
     if file_book:

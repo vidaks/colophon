@@ -17,7 +17,7 @@ _ALIAS = {
     "bik": "ceb",
 }
 
-_ALLOWED_STOPWORDS = {
+_PRIMARY_STOPWORDS = {
     "en": {"the", "and", "that", "with", "from", "have", "this", "they", "were", "said", "what", "when", "into", "their"},
     "no": {"og", "det", "som", "ikke", "han", "hun", "med", "for", "var", "til", "jeg", "har", "den", "på"},
     "tl": {"ang", "mga", "sa", "ng", "na", "ay", "ko", "mo", "siya", "ito", "hindi", "para", "nang", "kung"},
@@ -33,12 +33,13 @@ _FOREIGN_STOPWORDS = {
     "nl": {"het", "een", "van", "dat", "niet", "met", "voor", "zijn", "aan", "maar", "haar", "ook", "nog", "werd"},
     "pl": {"nie", "się", "jest", "jak", "ale", "tylko", "przez", "jako", "jego", "jej", "był", "była", "które", "który"},
     "sv": {"och", "att", "det", "som", "inte", "för", "med", "var", "han", "hon", "till", "jag", "den", "från"},
-    "da": {"og", "det", "som", "ikke", "han", "hun", "med", "for", "var", "til", "jeg", "har", "af", "fra"},
     "fi": {"oli", "hän", "että", "mutta", "kun", "niin", "sen", "olla", "vain", "kuin", "ovat", "tämä", "sitä", "myös"},
     "cs": {"jsem", "jsou", "jako", "ale", "jen", "když", "byl", "byla", "nebo", "jeho", "její", "který", "která", "však"},
     "ro": {"care", "este", "pentru", "sunt", "mai", "fost", "sau", "dar", "când", "după", "într", "fără", "către", "acest"},
 }
 
+NON_LATIN = "non-latin"
+_NON_LATIN_CODES = {"ar", "be", "bg", "el", "fa", "ja", "ko", "mk", "ru", "sr", "uk", "ur", "zh"}
 _NON_LATIN = re.compile(r"[\u0400-\u04FF\u0600-\u06FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0370-\u03FF]")
 _WORD = re.compile(r"[a-zA-Z\u00C0-\u024F]+")
 
@@ -64,19 +65,27 @@ def edition_languages(env_value=None):
     return allowed_languages(env_value) or {"en"}
 
 
-def is_allowed(code, allowed=None):
-    """True when code is in allowed (or when allowed filtering is disabled)."""
-    allow = allowed_languages() if allowed is None else allowed
-    if not allow:
+def prose_allowed(detected, allowed):
+    """False only when the detected prose language rules out every allowed language.
+
+    `detected` comes from detect_prose_language, which cannot name a language it does not
+    know. When such a language is allowed, nothing is ruled out."""
+    if not allowed or not detected:
         return True
-    norm = normalize_code(code)
-    return not norm or norm in allow
+    reported = {"no" if code == "da" else code for code in allowed}
+    if reported - set(_PRIMARY_STOPWORDS) - set(_FOREIGN_STOPWORDS) - _NON_LATIN_CODES:
+        return True
+    if detected == NON_LATIN:
+        return bool(allowed & _NON_LATIN_CODES)
+    return detected in reported
 
 
 def detect_prose_language(text):
     """Detect language from body prose (>= 250 words), avoiding unreliable OPF tags.
 
-    Returns (lang_code, confidence) when decisive, else (None, 0.0).
+    Returns (lang_code, confidence) when decisive, else (None, 0.0). Text in a non-Latin
+    script returns NON_LATIN. Danish is reported as "no": the stopwords are nearly the
+    same, and older Norwegian prose is spelled as Danish.
     """
     if not text:
         return None, 0.0
@@ -84,27 +93,21 @@ def detect_prose_language(text):
     if len(non_space) >= 600:
         non_latin = len(_NON_LATIN.findall(non_space)) / len(non_space)
         if non_latin >= 0.25:
-            return "non-latin", round(min(0.99, non_latin), 2)
+            return NON_LATIN, round(min(0.99, non_latin), 2)
 
     words = _WORD.findall(text.lower())
     if len(words) < 250:
         return None, 0.0
-    n = len(words)
 
-    best_allowed_lang, best_allowed = max(
-        ((lang, sum(1 for w in words if w in sw) / n) for lang, sw in _ALLOWED_STOPWORDS.items()),
-        key=lambda kv: kv[1],
-    )
-    if best_allowed >= 0.025:
-        return best_allowed_lang, round(min(0.99, best_allowed * 5.0), 2)
+    def best(stopwords):
+        return max(((lang, sum(w in sw for w in words) / len(words)) for lang, sw in stopwords.items()),
+                   key=lambda kv: kv[1])
 
-    if best_allowed >= 0.015:
-        return None, 0.0
-
-    best_foreign_lang, best_foreign = max(
-        ((lang, sum(1 for w in words if w in sw) / n) for lang, sw in _FOREIGN_STOPWORDS.items()),
-        key=lambda kv: kv[1],
-    )
-    if best_foreign >= 0.04:
-        return best_foreign_lang, round(min(0.99, best_foreign * 5.0), 2)
+    primary, primary_share = best(_PRIMARY_STOPWORDS)
+    foreign, foreign_share = best(_FOREIGN_STOPWORDS)
+    # Related languages share stopwords, so a foreign set has to win clearly.
+    if foreign_share >= 0.04 and foreign_share >= 1.5 * primary_share:
+        return foreign, round(min(0.99, foreign_share * 5.0), 2)
+    if primary_share >= 0.025:
+        return primary, round(min(0.99, primary_share * 5.0), 2)
     return None, 0.0

@@ -70,6 +70,23 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["verdict"], verify.MATCH)
         self.assertEqual(r["source"], "isbn-id")
 
+    def test_colophon_isbn_of_another_book_never_rejects(self):
+        for opf_title in (None, "The Rise of Endymion"):
+            sig = {"opf_isbns": [], "colophon_isbns": ["9780000000002"], "opf_title": opf_title}
+            with mock.patch.object(resolver, "resolve", return_value={"action": "none"}):
+                r = _run({"hcid": "438682"}, sig, isbn_map={"9780000000002": _book("77", "Hyperion")},
+                         by_id={"438682": _book("438682", "The Rise of Endymion")})
+            self.assertEqual(r["verdict"], verify.UNVERIFIABLE, opf_title)
+
+    def test_colophon_isbn_of_the_requested_book_needs_the_file_title(self):
+        # The file is "Hyperion" and its back matter advertises the requested sequel.
+        sig = {"opf_isbns": [], "colophon_isbns": ["9780307781925"], "opf_title": "Hyperion"}
+        with mock.patch.object(resolver, "resolve", return_value={"action": "none"}):
+            r = _run({"hcid": "438682"}, sig,
+                     isbn_map={"9780307781925": _book("438682", "The Rise of Endymion")},
+                     by_id={"438682": _book("438682", "The Rise of Endymion")})
+        self.assertEqual(r["verdict"], verify.UNVERIFIABLE)
+
     def test_unverifiable_isbn_unresolved_no_title(self):
         # ISBN doesn't resolve and the file has no title to adjudicate on → held, no LLM
         r = _run({"hcid": "1"}, {"opf_isbns": ["nope"]}, isbn_map={})
