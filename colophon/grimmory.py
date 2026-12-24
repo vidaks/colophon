@@ -364,16 +364,29 @@ _DEDUP_INVENTORY = (
     "IFNULL(DATE(b.added_on),''), "
     "IFNULL((SELECT GROUP_CONCAT(f.file_name ORDER BY f.id SEPARATOR '|') "
     "  FROM book_file f WHERE f.book_id=bm.book_id),''), "
-    "(EXISTS(SELECT 1 FROM user_book_progress p WHERE p.book_id=bm.book_id "
-    "  AND p.read_status IS NOT NULL AND p.read_status<>'UNREAD') "
-    " OR EXISTS(SELECT 1 FROM annotations an WHERE an.book_id=bm.book_id)) "
+    # A book that was opened but barely read keeps read_status UNREAD, so any progress
+    # row counts, whatever its status.
+    "(EXISTS(SELECT 1 FROM user_book_progress p WHERE p.book_id=bm.book_id) "
+    " OR EXISTS(SELECT 1 FROM user_book_file_progress fp JOIN book_file pf ON pf.id=fp.book_file_id "
+    "  WHERE pf.book_id=bm.book_id) "
+    " OR EXISTS(SELECT 1 FROM reading_sessions rs WHERE rs.book_id=bm.book_id) "
+    " OR EXISTS(SELECT 1 FROM annotations an WHERE an.book_id=bm.book_id) "
+    " OR EXISTS(SELECT 1 FROM pdf_annotations pa WHERE pa.book_id=bm.book_id) "
+    " OR EXISTS(SELECT 1 FROM book_marks mk WHERE mk.book_id=bm.book_id) "
+    " OR EXISTS(SELECT 1 FROM book_notes n1 WHERE n1.book_id=bm.book_id) "
+    " OR EXISTS(SELECT 1 FROM book_notes_v2 n2 WHERE n2.book_id=bm.book_id)), "
+    "EXISTS(SELECT 1 FROM book_shelf_mapping sm WHERE sm.book_id=bm.book_id), "
+    "IFNULL(bm.language,''), IFNULL(bm.subtitle,'') "
     "FROM book_metadata bm JOIN book b ON b.id=bm.book_id "
     "WHERE b.deleted IS NULL OR b.deleted=0;"
 )
 
 _MULTIFILE_BOOKS = (
     "SELECT f.book_id, IFNULL(bm.title,''), f.id, IFNULL(f.file_name,''), "
-    "IFNULL(f.file_size_kb,0) "
+    "IFNULL(f.file_size_kb,0), "
+    "EXISTS(SELECT 1 FROM user_book_file_progress fp WHERE fp.book_file_id=f.id), "
+    "IFNULL((SELECT GROUP_CONCAT(a.name ORDER BY m.sort_order SEPARATOR ', ') "
+    "  FROM book_metadata_author_mapping m JOIN author a ON a.id=m.author_id WHERE m.book_id=f.book_id),'') "
     "FROM book_file f "
     "JOIN book b ON b.id=f.book_id "
     "JOIN book_metadata bm ON bm.book_id=f.book_id "
@@ -446,7 +459,7 @@ def dedup_inventory():
     rows = []
     for line in _db(_DEDUP_INVENTORY).splitlines():
         c = line.split("\t")
-        if len(c) < 11:
+        if len(c) < 14:
             continue
         file_names = [f for f in c[9].split("|") if f]
         formats = [os.path.splitext(f)[1].lstrip(".").lower() for f in file_names]
@@ -455,6 +468,7 @@ def dedup_inventory():
             "hcid": c[3].strip(), "series_name": c[4], "series_number": c[5].strip(),
             "authors": c[6], "kb": int(c[7] or 0), "added": c[8],
             "file_names": file_names, "formats": formats, "has_progress": c[10] == "1",
+            "on_shelf": c[11] == "1", "language": c[12].strip(), "subtitle": c[13],
         })
     return rows
 
@@ -464,16 +478,17 @@ def multifile_books():
     grouped = {}
     for line in _db(_MULTIFILE_BOOKS).splitlines():
         c = line.split("\t")
-        if len(c) < 5:
+        if len(c) < 7:
             continue
         bid = int(c[0])
-        entry = grouped.setdefault(bid, {"book_id": bid, "title": c[1], "files": []})
+        entry = grouped.setdefault(bid, {"book_id": bid, "title": c[1], "authors": c[6], "files": []})
         fname = c[3]
         entry["files"].append({
             "file_id": int(c[2]),
             "file_name": fname,
             "format": os.path.splitext(fname)[1].lstrip(".").lower(),
             "kb": int(c[4] or 0),
+            "has_progress": c[5] == "1",
         })
     return list(grouped.values())
 

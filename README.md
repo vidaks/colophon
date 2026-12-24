@@ -78,6 +78,7 @@ Copy `.env.example` to `.env` and configure the settings for your environment:
 | `COLOPHON_ENRICH_STUCK_AFTER` | Number of failed match attempts before marking an import as stuck (default: `6`) |
 | `COLOPHON_ALLOWED_LANGUAGES` | Comma-separated ISO language codes allowed by `verify` prose detection and preferred for Hardcover editions |
 | `COLOPHON_ALLOW_DELETE` | Set to `1` to enable `dedup --apply` and `grimmory.delete_books()` (disabled by default) |
+| `COLOPHON_MAINTAIN_DEDUP` | Set to `1` together with `COLOPHON_ALLOW_DELETE` to let `maintain --apply` prune duplicates (disabled by default) |
 | `SMTP_*`, `OVERSIGHT_TO` | SMTP server settings and recipient address for status emails |
 
 ## Usage
@@ -136,7 +137,7 @@ Colophon is designed for unattended operation with strict safeguards:
 
 Keep two considerations in mind:
 
-1. **Reverting changes:** The `revert` command restores metadata updates applied during `heal`, `backfill`, `resolve`, and `series-audit` runs. The `enrich` command only triggers an initial server metadata lookup for unidentified books and does not record prior state, so it cannot be undone with `revert`.
+1. **Reverting changes:** The `revert` command restores metadata updates applied during `heal`, `backfill`, `resolve`, and `series-audit` runs. The `enrich` command only triggers an initial server metadata lookup for unidentified books and does not record prior state, so it cannot be undone with `revert`. Books and files that `dedup` deletes cannot be restored either.
 2. **Third-party data:** Commands like `resolve` and `series-audit` send book titles and author names to Hardcover and Anthropic. Do not run these commands on libraries containing sensitive titles you do not wish to send to external APIs.
 
 ## Architecture and Portability

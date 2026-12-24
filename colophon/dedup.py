@@ -9,12 +9,20 @@ import os
 import re
 import time
 from collections import defaultdict
+from itertools import combinations
 
-from . import grimmory, matcher
+from . import grimmory, languages, matcher
 from .heal import assert_preconditions
 
 _FORMAT_RANK = {"epub": 5, "cbz": 4, "cbr": 4, "pdf": 3, "azw3": 2, "mobi": 1}
 _TRAILING_NOISE = re.compile(r"(?:\s*[\(\[][^\)\]]*[\)\]])+\s*$")
+# Servers truncate long file names, so a bracket can end at the " - " before the author.
+_BRACKETED = re.compile(r"[\(\[].*?(?:[\)\]]|\s-\s|$)")
+_VOLUME = re.compile(
+    r"(?i)(?:\b(?:vol(?:ume)?|books?|part|episode|issue|tome|bok|bind|del)\b\.?\s*#?\s*|#\s*)"
+    r"(\d+(?:\.\d+)?|(?:one|two|three|four|five|six|seven|eight|nine|ten|[ivx]+)\b)")
+_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+_ROMAN = {"i": 1, "v": 5, "x": 10}
 
 
 def _clean_title_key(title):
@@ -42,15 +50,63 @@ def _primary_author_key(authors):
     return " ".join(sorted(set(matcher._norm(first).split())))
 
 
-def _series_conflict(a, b):
+def _number(token):
+    token = token.lower()
+    if token[0].isdigit():
+        return float(token)
+    if token in _WORDS:
+        return float(_WORDS.index(token) + 1)
+    values = [_ROMAN[c] for c in token]
+    return float(sum(-v if v < max(values[i:]) else v for i, v in enumerate(values)))
+
+
+def _volumes(text):
+    """Volume numbers a title states ("Volume 2", "Part II", "#3")."""
+    return {_number(m) for m in _VOLUME.findall(text or "")}
+
+
+def _numbers(text):
+    """Every number in the text that is not a year, plus its volume numbers."""
+    digits = {float(d) for d in re.findall(r"\d+(?:\.\d+)?", text or "")}
+    return {n for n in digits if not 1900 <= n < 2100} | _volumes(text)
+
+
+def _bracket_text(title):
+    """The trailing bracketed part that _clean_title_key drops."""
+    m = _TRAILING_NOISE.search((title or "").strip())
+    return m.group(0) if m else ""
+
+
+def _series_number(book):
+    raw = (book.get("series_number") or "").strip()
+    try:
+        return float(raw) if raw else None
+    except ValueError:
+        return raw
+
+
+def conflict(a, b):
+    """Why two records that share a title may be different books, or None."""
+    la, lb = (languages.normalize_code(x.get("language")) for x in (a, b))
+    if la and lb and la != lb:
+        return f"language {la} vs {lb}"
+    ta, tb = a.get("title") or "", b.get("title") or ""
+    if bool(matcher._COLLECTION.search(ta)) != bool(matcher._COLLECTION.search(tb)):
+        return "only one is a collection"
+    na, nb = _series_number(a), _series_number(b)
     sa, sb = matcher._norm(a.get("series_name")), matcher._norm(b.get("series_name"))
-    na, nb = (a.get("series_number") or "").strip(), (b.get("series_number") or "").strip()
-    if sa and sb and sa == sb and na and nb:
-        try:
-            return float(na) != float(nb)
-        except ValueError:
-            return na != nb
-    return False
+    if na is not None and nb is not None and na != nb and (sa == sb or not sa or not sb):
+        return f"series number {na} vs {nb}"
+    xa, xb = _bracket_text(ta), _bracket_text(tb)
+    if matcher._norm(xa) != matcher._norm(xb) and ((xa and xb) or not _numbers(xa or xb)):
+        return "bracketed text in title differs"
+    va = _volumes(f"{ta} {a.get('subtitle') or ''}") | _numbers(xa)
+    vb = _volumes(f"{tb} {b.get('subtitle') or ''}") | _numbers(xb)
+    if va != vb:
+        # One title may leave the volume out, but then its series number has to state it.
+        if (va and vb) or (nb if va else na) not in (va or vb):
+            return "volume number differs"
+    return None
 
 
 def rank_key(book):
@@ -69,7 +125,10 @@ def rank_key(book):
 
 
 def find_duplicates(inventory):
-    """Return duplicate groups as dicts with `keep`, `losers`, `protected`, and `reason`."""
+    """Return duplicate groups as dicts with `keep`, `losers`, `protected`, `held`, and `reason`.
+
+    A group whose members conflict with each other is held whole: `held` lists every member
+    but `keep`, and `losers` is empty."""
     by_id = {b["book_id"]: b for b in inventory}
     parent = {bid: bid for bid in by_id}
     reasons = {}
@@ -98,22 +157,14 @@ def find_duplicates(inventory):
             by_hcid[hcid].append(b)
 
     for bucket in by_ta.values():
-        if len(bucket) < 2:
-            continue
-        anchor = bucket[0]
-        for other in bucket[1:]:
-            if not _series_conflict(anchor, other):
-                union(anchor["book_id"], other["book_id"], "same-title-author")
+        for a, b in combinations(bucket, 2):
+            if not conflict(a, b):
+                union(a["book_id"], b["book_id"], "same-title-author")
 
     for bucket in by_hcid.values():
-        if len(bucket) < 2:
-            continue
-        for i, a in enumerate(bucket):
-            for b in bucket[i + 1:]:
-                if _series_conflict(a, b):
-                    continue
-                if matcher._title_match_strict(a.get("title"), b.get("title")):
-                    union(a["book_id"], b["book_id"], "same-hcid-title")
+        for a, b in combinations(bucket, 2):
+            if matcher._title_match_strict(a.get("title"), b.get("title")) and not conflict(a, b):
+                union(a["book_id"], b["book_id"], "same-hcid-title")
 
     clusters = defaultdict(list)
     for bid, b in by_id.items():
@@ -125,9 +176,13 @@ def find_duplicates(inventory):
             continue
         ordered = sorted(members, key=rank_key, reverse=True)
         keep = ordered[0]
-        losers, protected = [], []
+        losers, protected, held = [], [], []
+        # Two conflicting books can each match a third one that states no volume.
+        clash = next(filter(None, (conflict(a, b) for a, b in combinations(members, 2))), None)
         for m in ordered[1:]:
-            if m.get("has_progress"):
+            if clash:
+                held.append(m)
+            elif m.get("has_progress") or m.get("on_shelf"):
                 protected.append(m)
             else:
                 losers.append(m)
@@ -135,14 +190,36 @@ def find_duplicates(inventory):
             "keep": keep,
             "losers": losers,
             "protected": protected,
-            "reason": reasons.get(root, "same-title-author"),
+            "held": held,
+            "reason": clash or reasons.get(root, "same-title-author"),
         })
     groups.sort(key=lambda g: (matcher._norm(g["keep"].get("title")), g["keep"]["book_id"]))
     return groups
 
 
+def _names_only(file_name, title, authors):
+    """Whether a file name says nothing beyond the title, the authors and bracketed text."""
+    key = _clean_title_key(title)
+    name = f" {matcher._norm(_BRACKETED.sub(' ', file_name))} "
+    if not key or f" {key} " not in name:
+        return False
+    rest = name.replace(f" {key} ", " ", 1).split()
+    return set(rest) <= set(matcher._norm(authors).split())
+
+
+def _same_content(row, primary, other):
+    """Whether two files of one record look like the same book, judged by name: both name
+    only that book, and both state the same numbers. A record can also hold several parts."""
+    names = [os.path.splitext(f.get("file_name") or "")[0] for f in (primary, other)]
+    if not all(_names_only(n, row.get("title"), row.get("authors")) for n in names):
+        return False
+    collections = {bool(matcher._COLLECTION.search(n)) for n in names}
+    return len(collections) == 1 and _numbers(names[0]) == _numbers(names[1])
+
+
 def find_redundant_files(multifile_rows, get_primary_id_fn):
-    """Find non-primary book_file rows strictly inferior to or smaller than primary."""
+    """Find non-primary book_file rows that hold the same book as the primary in a lower
+    format or a smaller file. A file that cannot be shown to be redundant is kept."""
     groups = []
     for row in multifile_rows:
         bid = row["book_id"]
@@ -157,23 +234,25 @@ def find_redundant_files(multifile_rows, get_primary_id_fn):
             continue
         p_rank = _FORMAT_RANK.get(primary.get("format") or "", 0)
         p_kb = int(primary.get("kb") or 0)
-        redundant, kept_larger = [], []
+        redundant, kept = [], []
         for f in files:
             if f["file_id"] == primary_id:
                 continue
             f_rank = _FORMAT_RANK.get(f.get("format") or "", 0)
             f_kb = int(f.get("kb") or 0)
-            if f_rank < p_rank or (f_rank == p_rank and f_kb <= p_kb):
+            inferior = f_rank < p_rank or (f_rank == p_rank and f_kb <= p_kb)
+            if (f_rank and inferior and not f.get("has_progress")
+                    and _same_content(row, primary, f)):
                 redundant.append(f)
             else:
-                kept_larger.append(f)
+                kept.append(f)
         if redundant:
             groups.append({
                 "book_id": bid,
                 "title": row.get("title") or "",
                 "primary_file": primary,
                 "redundant_files": redundant,
-                "kept_larger": kept_larger,
+                "kept": kept,
             })
     groups.sort(key=lambda g: g["book_id"])
     return groups
@@ -181,6 +260,12 @@ def find_redundant_files(multifile_rows, get_primary_id_fn):
 
 def allow_delete_enabled():
     return os.environ.get("COLOPHON_ALLOW_DELETE") == "1"
+
+
+def maintain_enabled():
+    """Whether `maintain --apply` may prune. COLOPHON_ALLOW_DELETE alone is not enough: the
+    acquisition gate sets it to delete rejected downloads."""
+    return allow_delete_enabled() and os.environ.get("COLOPHON_MAINTAIN_DEDUP") == "1"
 
 
 def _primary_file_id(g, book_id):
@@ -290,7 +375,7 @@ def render(res):
     L = [f"# Colophon duplicate audit — {time.strftime('%Y-%m-%d %H:%M')}",
          f"\n**{res['total']}** live books scanned · **{len(groups)}** duplicate group(s) · "
          f"**{len(res['deleted'])}** books deleted · **{len(file_groups)}** multi-file book(s) · "
-         f"**{len(deleted_files)}** files deleted · **{res['protected']}** protected (reading progress) · "
+         f"**{len(deleted_files)}** files deleted · **{res['protected']}** protected (reading data or shelf) · "
          f"**{len(res['errors'])}** errors."]
     if res.get("blocked_reason"):
         L.append(f"\n_Delete blocked: {res['blocked_reason']}_")
@@ -304,7 +389,10 @@ def render(res):
             L.append(f"  - {'DELETED' if res['apply'] else 'drop'} `{m['book_id']}` {m['title']!r} ({m_fmt}, {m['kb']} KB)")
         for m in grp["protected"]:
             m_fmt = "/".join(m.get("formats") or ["?"])
-            L.append(f"  - protected `{m['book_id']}` {m['title']!r} ({m_fmt}, {m['kb']} KB, has progress)")
+            L.append(f"  - protected `{m['book_id']}` {m['title']!r} ({m_fmt}, {m['kb']} KB, reading data or shelf)")
+        for m in grp.get("held", []):
+            m_fmt = "/".join(m.get("formats") or ["?"])
+            L.append(f"  - held `{m['book_id']}` {m['title']!r} ({m_fmt}, {m['kb']} KB)")
     for fg in file_groups:
         pf = fg["primary_file"]
         L.append(

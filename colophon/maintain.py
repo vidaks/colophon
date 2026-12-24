@@ -42,7 +42,7 @@ def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
         res["errors"].append(f"resolve: {str(e)[:200]}")
     # Dedup: remove redundant duplicate copies (preserving progress and most complete
     # file) before series_audit so losers don't linger in dup-overlap.
-    if not apply or dedup.allow_delete_enabled():
+    if not apply or dedup.maintain_enabled():
         try:
             res["dedup"] = dedup.run(g=g, store=store, apply=apply)
             if res["dedup"]["errors"]:

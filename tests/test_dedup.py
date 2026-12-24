@@ -10,11 +10,12 @@ from colophon.store import Store
 
 def _item(bid, title="Dune", authors="Frank Herbert", formats=("epub",), kb=500,
           hcid="100", series_name="Dune", series_number="1", has_progress=False,
-          added="2026-01-01"):
+          added="2026-01-01", **extra):
     return {
         "book_id": bid, "title": title, "authors": authors, "formats": list(formats),
         "kb": kb, "hcid": hcid, "series_name": series_name, "series_number": series_number,
         "has_progress": has_progress, "added": added, "isbn": "", "file_names": [],
+        **extra,
     }
 
 
@@ -95,9 +96,10 @@ class FindRedundantFiles(unittest.TestCase):
             {
                 "book_id": 680,
                 "title": "Abaddon's Gate",
+                "authors": "James S. A. Corey",
                 "files": [
-                    {"file_id": 675, "file_name": "a.epub", "format": "epub", "kb": 2203},
-                    {"file_id": 680, "file_name": "b.epub", "format": "epub", "kb": 1195},
+                    {"file_id": 675, "file_name": "Abaddon's Gate.epub", "format": "epub", "kb": 2203},
+                    {"file_id": 680, "file_name": "Abaddon's Gate - James S. A. Corey (2013).epub", "format": "epub", "kb": 1195},
                 ],
             },
             {
@@ -163,9 +165,10 @@ class RunDedup(unittest.TestCase):
         multifile = [{
             "book_id": 680,
             "title": "Abaddon's Gate",
+                "authors": "James S. A. Corey",
             "files": [
-                {"file_id": 675, "file_name": "a.epub", "format": "epub", "kb": 2203},
-                {"file_id": 680, "file_name": "b.epub", "format": "epub", "kb": 1195},
+                {"file_id": 675, "file_name": "Abaddon's Gate.epub", "format": "epub", "kb": 2203},
+                {"file_id": 680, "file_name": "Abaddon's Gate - James S. A. Corey (2013).epub", "format": "epub", "kb": 1195},
             ],
         }]
 
@@ -187,6 +190,110 @@ class RunDedup(unittest.TestCase):
         rows = store.recent(5)
         self.assertEqual(rows[0]["action"], "dedup-delete-file")
         self.assertEqual(rows[0]["book_id"], 680)
+
+
+class ConflictingCopies(unittest.TestCase):
+    """Two records with one title are only duplicates when nothing says they differ."""
+
+    def _groups(self, *items):
+        return dedup.find_duplicates([_item(i, **{"hcid": "", "series_name": "", "series_number": "", **kw})
+                                      for i, kw in enumerate(items, 1)])
+
+    def test_volumes_in_brackets_are_different_books(self):
+        for a, b in (("Saga (Volume 1)", "Saga (Volume 2)"), ("Saga (Part I)", "Saga (Part II)"),
+                     ("Saga (Volume One)", "Saga (Volume Two)"), ("Saga (1)", "Saga (2)"),
+                     ("Saga", "Saga (Volume 2)")):
+            self.assertEqual(self._groups({"title": a}, {"title": b}), [], (a, b))
+
+    def test_unexplained_bracket_text_is_a_different_book(self):
+        self.assertEqual(self._groups({"title": "Saga"}, {"title": "Saga (Graphic Novel)"}), [])
+        self.assertEqual(len(self._groups({"title": "Saga (Illustrated)"}, {"title": "Saga (Illustrated)"})), 1)
+
+    def test_volume_in_subtitle_is_a_different_book(self):
+        self.assertEqual(self._groups({"title": "Saga", "subtitle": "Volume 1"},
+                                      {"title": "Saga", "subtitle": "Volume 2"}), [])
+
+    def test_collection_is_not_a_copy_of_the_single_book(self):
+        self.assertEqual(self._groups({"title": "Dune (Books 1-3)", "series_number": "1"},
+                                      {"title": "Dune", "series_number": "1"}), [])
+
+    def test_unnumbered_copy_does_not_bridge_two_volumes(self):
+        saga = {"title": "Saga", "series_name": "Saga"}
+        groups = self._groups({"title": "Saga"}, {**saga, "series_number": "1"},
+                              {**saga, "series_number": "2"})
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["losers"], [])
+        self.assertEqual(len(groups[0]["held"]), 2)
+        self.assertIn("series number", groups[0]["reason"])
+
+    def test_known_different_languages_are_never_grouped(self):
+        for hcid in ("", "100"):
+            self.assertEqual(self._groups({"hcid": hcid, "language": "en"},
+                                          {"hcid": hcid, "language": "nb"}), [])
+
+    def test_same_or_unknown_language_still_groups(self):
+        for a, b in (("en", "en-US"), ("EN", "eng"), ("en", "")):
+            groups = self._groups({"language": a, "kb": 900}, {"language": b, "kb": 100})
+            self.assertEqual([m["book_id"] for m in groups[0]["losers"]], [2], (a, b))
+
+    def test_shelved_copy_is_protected(self):
+        groups = self._groups({"kb": 900}, {"kb": 100, "on_shelf": True})
+        self.assertEqual(groups[0]["losers"], [])
+        self.assertEqual([m["book_id"] for m in groups[0]["protected"]], [2])
+
+
+class RedundantFileEvidence(unittest.TestCase):
+    def _redundant(self, title, primary, other, **other_kw):
+        def f(fid, name, kb):
+            return {"file_id": fid, "file_name": name, "format": name.rsplit(".", 1)[1], "kb": kb}
+        rows = [{"book_id": 1, "title": title, "authors": "Frank Herbert",
+                 "files": [f(1, primary, 900), {**f(2, other, 800), **other_kw}]}]
+        return bool(dedup.find_redundant_files(rows, {1: 1}.get))
+
+    def test_parts_of_one_book_are_kept(self):
+        self.assertFalse(self._redundant("It", "It - Part 1.epub", "It - Part 2.epub"))
+        self.assertFalse(self._redundant("It", "It.epub", "It - Part 2.epub"))
+        self.assertFalse(self._redundant("Saga", "Saga 001.cbz", "Saga 002.cbz"))
+
+    def test_file_without_the_title_is_kept(self):
+        self.assertFalse(self._redundant("Dune", "Dune.epub", "252a9f150a79f9ba.epub"))
+
+    def test_file_that_names_another_book_is_kept(self):
+        self.assertFalse(self._redundant("Dune", "Dune.epub", "Dune Messiah - Frank Herbert.mobi"))
+
+    def test_truncated_series_bracket_is_ignored(self):
+        self.assertTrue(self._redundant("The Tiger and the Wolf", "The Tiger and the Wolf (Echoes of the F - Frank Herbert.epub",
+                                        "The Tiger and the Wolf_ Frank Herbert.epub"))
+
+    def test_unranked_format_is_kept(self):
+        self.assertFalse(self._redundant("Dune", "Dune.epub", "Dune.m4b"))
+
+    def test_file_with_a_reading_position_is_kept(self):
+        self.assertFalse(self._redundant("Dune", "Dune.epub", "Dune.mobi", has_progress=True))
+
+    def test_same_book_in_a_lower_format_is_redundant(self):
+        self.assertTrue(self._redundant("Dune", "Dune - Frank Herbert (1965).epub", "Dune.mobi"))
+
+
+class InventoryQuery(unittest.TestCase):
+    def test_row_carries_shelf_language_and_subtitle(self):
+        row = "7\tDune\t\t100\tDune\t1\tFrank Herbert\t500\t2026-01-01\tDune.epub\t0\t1\ten\tA Novel"
+        with mock.patch.object(dedup.grimmory, "_db", return_value=row) as db:
+            book = dedup.grimmory.dedup_inventory()[0]
+        self.assertEqual((book["has_progress"], book["on_shelf"], book["language"], book["subtitle"]),
+                         (False, True, "en", "A Novel"))
+        for table in ("user_book_progress", "user_book_file_progress", "reading_sessions", "annotations",
+                      "pdf_annotations", "book_marks", "book_notes", "book_notes_v2", "book_shelf_mapping"):
+            self.assertIn(f"FROM {table} ", db.call_args.args[0])
+
+
+class MaintainOptIn(unittest.TestCase):
+    def test_allow_delete_alone_does_not_let_maintain_prune(self):
+        for env, want in (({"COLOPHON_ALLOW_DELETE": "1"}, False),
+                          ({"COLOPHON_MAINTAIN_DEDUP": "1"}, False),
+                          ({"COLOPHON_ALLOW_DELETE": "1", "COLOPHON_MAINTAIN_DEDUP": "1"}, True)):
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(dedup.maintain_enabled(), want, env)
 
 
 if __name__ == "__main__":
