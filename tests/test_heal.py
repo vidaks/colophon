@@ -18,7 +18,7 @@ class FakeG:
     def __init__(self):
         self.puts, self.refreshes = [], []
 
-    def put_identity(self, bid, isbn, hcid, slug):
+    def put_identity(self, bid, isbn, hcid, slug, clear=()):
         self.puts.append((bid, isbn, hcid, slug))
 
     def refresh(self, ids, provider=None):
@@ -111,6 +111,12 @@ class PutIdentityWithoutIsbn(unittest.TestCase):
         self.assertTrue(body["metadata"]["isbn13Locked"])
         self.assertTrue(body["metadata"]["isbn10Locked"])
 
+    def test_clears_the_named_fields_as_well(self):
+        g, calls = Grimmory.__new__(Grimmory), []
+        g._call = lambda method, path, body=None: (calls.append(body) or (200, "{}"))
+        g.put_identity(5, None, "1", clear=["subtitle"])
+        self.assertEqual(calls[0]["clearFlags"], {"subtitle": True, "isbn13": True, "isbn10": True})
+
     def test_isbn_heal_clears_nothing(self):
         self.assertEqual(self._put(TARGET, "1", "s")["clearFlags"], {})
 
@@ -141,7 +147,8 @@ class LiveBook:
         self.providers = []
         self.columns = {k: c for k, c in heal._RESTORED_FIELDS + heal._RESTORED_LOCKS}
 
-    def put_identity(self, bid, isbn, hcid, slug):
+    def put_identity(self, bid, isbn, hcid, slug, clear=()):
+        self.book.update({self.columns[k]: None for k in clear})
         self.book.update(isbn_13=isbn, hardcover_book_id=hcid, hardcover_id=slug, isbn_13_locked=1)
 
     def put_metadata(self, bid, meta, clear_flags=None):
@@ -199,6 +206,34 @@ class RefreshedTitle(unittest.TestCase):
         g = LiveBook(self.CENTAUR, {"title": "T", "cover_updated_on": "b"})
         self._run(g, heal.heal_book, TARGET, "1", "s", dry_run=False, title="T")
         self.assertEqual(g.providers, [None])
+
+    def test_details_of_the_previous_work_are_cleared(self):
+        book = {**self.CENTAUR, "subtitle": "Roman", "description": "Another book",
+                "publisher": "Heyne", "publisher_locked": 1}
+        g = LiveBook(book, {"title": "The Death of the Centaur", "cover_updated_on": "b"})
+        self._heal(g)
+        self.assertEqual([g.book[c] for c in ("subtitle", "description", "page_count")], [None] * 3)
+        self.assertEqual(g.book["publisher"], "Heyne")
+
+    def test_refused_heal_and_revert_bring_the_details_back(self):
+        book = {**self.CENTAUR, "subtitle": "Roman", "description": "A \"quoted\"\nblurb"}
+        refused = LiveBook(book, self.WRONG)
+        with self.assertRaises(heal.WrongWorkError):
+            self._heal(refused)
+        self.assertEqual(refused.book["description"], book["description"])
+
+        healed = LiveBook(book, {"title": "The Death of the Centaur", "cover_updated_on": "b"})
+        self._heal(healed)
+        a, b, c = self._patched(healed)
+        with a, b, c:
+            heal.revert_run(healed, self.store, "run-t", dry_run=False)
+        self.assertEqual((healed.book["subtitle"], healed.book["description"]), ("Roman", book["description"]))
+
+    def test_details_stay_when_the_identity_does_not_change(self):
+        same = {"hardcover_book_id": "7", "isbn_13": None, "description": "Right"}
+        self.assertEqual(heal._stale_details(same, None, 7), [])
+        self.assertEqual(heal._stale_details({**same, "isbn_13": TARGET}, None, 7), ["description"])
+        self.assertEqual(heal._stale_details({**same, "hardcover_book_id": "8"}, TARGET, 7), [])
 
     def test_refresh_that_never_lands_can_be_retried(self):
         g = LiveBook(self.CENTAUR, {})

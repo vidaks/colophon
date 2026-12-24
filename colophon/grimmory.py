@@ -105,12 +105,12 @@ class Grimmory:
             raise GrimmoryError(f"PUT metadata returned {st}: {resp[:200]}")
         return resp
 
-    def put_identity(self, book_id, isbn=None, hcid=None, slug=None):
+    def put_identity(self, book_id, isbn=None, hcid=None, slug=None, clear=()):
         """Set + LOCK the identity fields (the proven heal write).
 
         An hcid without an ISBN identifies a work that has none, so the stored ISBNs
-        are cleared and locked empty."""
-        meta, clear = {}, None
+        are cleared and locked empty. `clear` names further fields to empty."""
+        meta, clear = {}, {key: True for key in clear}
         if isbn is not None:
             meta["isbn13"] = isbn
             meta["isbn13Locked"] = True
@@ -125,7 +125,7 @@ class Grimmory:
         if isbn is None and hcid is not None:
             # The server looks up a stored ISBN before the locked id, so an ISBN from
             # another work would decide what the refresh fetches.
-            clear = {"isbn13": True, "isbn10": True}
+            clear.update(isbn13=True, isbn10=True)
             meta["isbn13Locked"] = meta["isbn10Locked"] = True
         return self.put_metadata(book_id, meta, clear_flags=clear)
 
@@ -201,9 +201,10 @@ class Grimmory:
 SNAPSHOT_COLS = [
     "title", "subtitle", "series_name", "series_number", "series_total",
     "isbn_13", "isbn_10", "hardcover_book_id", "hardcover_id", "page_count",
-    "language", "cover_updated_on",
+    "language", "description", "publisher", "google_id", "cover_updated_on",
     "isbn_13_locked", "isbn_10_locked", "hardcover_book_id_locked", "hardcover_id_locked",
     "series_name_locked", "series_number_locked",
+    "subtitle_locked", "description_locked", "page_count_locked", "publisher_locked", "google_id_locked",
 ]
 
 

@@ -73,6 +73,24 @@ def _refresh(g, book_id, before, title=None):
     raise ConvergenceError(f"refresh did not land, title is still {got!r}; {outcome}")
 
 
+_DETAILS = (
+    ("subtitle", "subtitle"), ("description", "description"), ("pageCount", "page_count"),
+    ("publisher", "publisher"), ("googleId", "google_id"),
+)
+
+
+def _stale_details(before, isbn, hcid):
+    """The details to clear with an identity that has no ISBN. The server keeps an old value
+    when Hardcover has none, so another book's details would stay. Locked fields are kept."""
+    if isbn is not None or hcid is None:
+        return []
+    had_isbn = before.get("isbn_13") or before.get("isbn_10")
+    if str(before.get("hardcover_book_id") or "") == str(hcid) and not had_isbn:
+        return []
+    return [key for key, col in _DETAILS
+            if before.get(col) not in (None, "") and not _is_locked(before, col + "_locked")]
+
+
 def heal_book(g, store, run_id, book_id, isbn, hcid=None, slug=None, dry_run=True, title=None):
     """Write and lock a book's identity, then refresh. `title` is the title the refresh
     must produce; leave it out to check only that the identity landed."""
@@ -87,7 +105,7 @@ def heal_book(g, store, run_id, book_id, isbn, hcid=None, slug=None, dry_run=Tru
         store.record(run_id, book_id, "heal", True, True, None, before, None, target)
         return {"book_id": book_id, "ok": True, "dry_run": True, "before": before, "target": target}
     try:
-        g.put_identity(book_id, isbn, hcid, slug)
+        g.put_identity(book_id, isbn, hcid, slug, clear=_stale_details(before, isbn, hcid))
         after = _refresh(g, book_id, before, title)
         if isbn is not None:
             if not after or _digits(after.get("isbn_13")) != _digits(isbn):
@@ -143,8 +161,8 @@ def heal_series(g, store, run_id, book_id, series_name=None, series_number=None,
 
 
 _RESTORED_FIELDS = (
-    ("title", "title"), ("subtitle", "subtitle"), ("language", "language"),
-    ("pageCount", "page_count"), ("isbn13", "isbn_13"), ("isbn10", "isbn_10"),
+    ("title", "title"), ("language", "language"), *_DETAILS,
+    ("isbn13", "isbn_13"), ("isbn10", "isbn_10"),
     ("hardcoverBookId", "hardcover_book_id"), ("hardcoverId", "hardcover_id"),
     ("seriesName", "series_name"), ("seriesNumber", "series_number"),
     ("seriesTotal", "series_total"),
@@ -155,6 +173,10 @@ _RESTORED_LOCKS = (
     ("hardcoverIdLocked", "hardcover_id_locked"),
     ("seriesNameLocked", "series_name_locked"), ("seriesNumberLocked", "series_number_locked"),
 )
+
+
+def _is_locked(snap, col):
+    return str(snap.get(col)) in ("1", "True", "true")
 
 
 def _restore_body(before):
@@ -170,13 +192,13 @@ def _restore_body(before):
             meta[key] = before[col]
     for key, col in _RESTORED_LOCKS:
         if col in before:
-            meta[key] = str(before[col]) in ("1", "True", "true")
+            meta[key] = _is_locked(before, col)
     return meta, clear
 
 
 def _restore(g, book_id, before, refresh):
     """Put a snapshot back. With `refresh`, the server first re-fetches the fields a
-    snapshot does not hold (authors, description, cover) for the restored identity."""
+    snapshot does not hold (authors, cover) for the restored identity."""
     meta, clear = _restore_body(before)
     g.put_metadata(book_id, meta, clear_flags=clear)
     if refresh:
