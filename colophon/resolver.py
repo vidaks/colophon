@@ -42,6 +42,12 @@ def _search_candidates(title, authors):
             hcid = str(c.get("hcid") or "")
             if hcid and hcid not in merged:
                 merged[hcid] = c
+    # For "Series: Title" the search returns the series' best-known books.
+    tail = (cleaned or title or "").partition(": ")[2].strip()
+    if len(tail) >= 4 and not any(matcher._title_match_strict(tail, c.get("title")) for c in merged.values()):
+        for c in hardcover.search(f"{tail} {authors}".strip(), per_page=8):
+            merged.setdefault(str(c.get("hcid") or ""), c)
+        merged.pop("", None)
     return list(merged.values())
 
 AUTO_CONF = 0.9          # auto-apply re-seeds at or above this confidence

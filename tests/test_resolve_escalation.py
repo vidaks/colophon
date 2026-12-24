@@ -60,6 +60,28 @@ class Escalation(unittest.TestCase):
         self.assertIsNone(out["proposals"][0]["source"])
 
 
+class SearchCandidates(unittest.TestCase):
+    CATALOG = {"Hyperion Cantos: Remembering Siri Dan Simmons": [(1, "Hyperion"), (2, "Hyperion Cantos")],
+               "Remembering Siri Dan Simmons": [(3, "Remembering Siri")],
+               "Hyperion Cantos: Hyperion Dan Simmons": [(1, "Hyperion")]}
+
+    def _search(self, title):
+        asked = []
+
+        def search(q, per_page=8):
+            asked.append(q)
+            return [{"hcid": i, "title": t} for i, t in self.CATALOG.get(q, [])]
+        with mock.patch.object(resolver.hardcover, "search", side_effect=search):
+            return [c["hcid"] for c in resolver._search_candidates(title, "Dan Simmons")], asked
+
+    def test_series_prefix_does_not_hide_the_book(self):
+        self.assertEqual(self._search("Hyperion Cantos: Remembering Siri")[0], [1, 2, 3])
+
+    def test_no_second_search_when_the_book_was_found(self):
+        self.assertEqual(self._search("Hyperion Cantos: Hyperion")[1], ["Hyperion Cantos: Hyperion Dan Simmons"])
+        self.assertEqual(self._search("Remembering Siri")[1], ["Remembering Siri Dan Simmons"])
+
+
 _CANDIDATE = {"hcid": 5, "title": "X", "authors": ["Y"], "users_count": 9, "pages": 1,
               "release_year": 2000, "compilation": False, "series_names": []}
 
