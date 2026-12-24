@@ -38,16 +38,26 @@ def assert_preconditions(g):
     return details
 
 
+def _start_refresh(g, book_id, current):
+    """Start the server refresh for a book whose snapshot is `current`."""
+    if (current or {}).get("isbn_13") or (current or {}).get("isbn_10"):
+        g.refresh([book_id])
+    else:
+        # Other providers can only search by title, and their first hit is often another book.
+        g.refresh([book_id], provider="Hardcover")
+
+
 def _refresh(g, book_id, before, title=None):
     """Refresh a book and return its new snapshot.
 
     With `title`, the refreshed title must match it. If it does not, the metadata in
     `before` is put back and ConvergenceError is raised (WrongWorkError when the refresh
     landed on another work, so a retry would do the same)."""
-    pending = signature(snapshot(book_id))
+    current = snapshot(book_id)
+    pending = signature(current)
     # Space the server refresh past Colophon's preceding Hardcover call to avoid 429 collisions.
     time.sleep(1.2)
-    g.refresh([book_id])
+    _start_refresh(g, book_id, current)
     after = wait_for_change(book_id, pending)
     got = (after or {}).get("title")
     if title is None or matcher._title_match_strict(got, title):
@@ -170,8 +180,9 @@ def _restore(g, book_id, before, refresh):
     meta, clear = _restore_body(before)
     g.put_metadata(book_id, meta, clear_flags=clear)
     if refresh:
-        pending = signature(snapshot(book_id))
-        g.refresh([book_id])
+        current = snapshot(book_id)
+        pending = signature(current)
+        _start_refresh(g, book_id, current)
         wait_for_change(book_id, pending)
         g.put_metadata(book_id, meta, clear_flags=clear)
     return snapshot(book_id)

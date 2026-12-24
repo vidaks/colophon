@@ -140,12 +140,17 @@ class Grimmory:
             raise GrimmoryError("put_series needs series_name or series_number")
         return self.put_metadata(book_id, meta)
 
-    def refresh(self, book_ids, refresh_covers=True, replace_mode="REPLACE_ALL"):
-        """Trigger a Hardcover-first refresh; grimmory fills from the (locked) ISBN."""
+    def refresh(self, book_ids, refresh_covers=True, replace_mode="REPLACE_ALL", provider=None):
+        """Trigger a Hardcover-first refresh; grimmory fills from the (locked) ISBN.
+        With `provider`, no other metadata provider is asked."""
         ro = dict(self.settings().get("defaultMetadataRefreshOptions") or {})
         ro["replaceMode"] = replace_mode
         ro["reviewBeforeApply"] = False
         ro["refreshCovers"] = refresh_covers
+        if provider:
+            ro["fieldOptions"] = {field: {"p1": provider}
+                                  for field, ranked in (ro.get("fieldOptions") or {}).items()
+                                  if ranked and provider in ranked.values()}
         st, resp = self._call("POST", "/tasks/start", {
             "taskType": "REFRESH_METADATA_MANUAL",
             "options": {"refreshType": "BOOKS", "bookIds": [int(b) for b in book_ids], "refreshOptions": ro},

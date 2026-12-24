@@ -21,7 +21,7 @@ class FakeG:
     def put_identity(self, bid, isbn, hcid, slug):
         self.puts.append((bid, isbn, hcid, slug))
 
-    def refresh(self, ids):
+    def refresh(self, ids, provider=None):
         self.refreshes.append(list(ids))
 
 
@@ -115,11 +115,30 @@ class PutIdentityWithoutIsbn(unittest.TestCase):
         self.assertEqual(self._put(TARGET, "1", "s")["clearFlags"], {})
 
 
+class RefreshProviders(unittest.TestCase):
+    def _options(self, **kw):
+        g, sent = Grimmory.__new__(Grimmory), []
+        g.settings = lambda: {"defaultMetadataRefreshOptions": {"fieldOptions": {
+            "title": {"p1": "Hardcover", "p2": "Google"}, "cover": {"p1": "Google", "p2": "Hardcover"},
+            "asin": {"p1": "Google", "p2": None}, "tags": None}}}
+        g._call = lambda method, path, body=None: (sent.append(body) or (200, "{}"))
+        g.refresh([1], **kw)
+        return sent[0]["options"]["refreshOptions"]["fieldOptions"]
+
+    def test_one_provider(self):
+        self.assertEqual(self._options(provider="Hardcover"),
+                         {"title": {"p1": "Hardcover"}, "cover": {"p1": "Hardcover"}})
+
+    def test_server_defaults(self):
+        self.assertEqual(self._options()["title"], {"p1": "Hardcover", "p2": "Google"})
+
+
 class LiveBook:
     """A server stand-in: `refreshed` is what a metadata refresh turns the book into."""
 
     def __init__(self, book, refreshed):
         self.book, self.refreshed, self.refreshes = dict(book), refreshed, 0
+        self.providers = []
         self.columns = {k: c for k, c in heal._RESTORED_FIELDS + heal._RESTORED_LOCKS}
 
     def put_identity(self, bid, isbn, hcid, slug):
@@ -129,7 +148,8 @@ class LiveBook:
         self.book.update({self.columns[k]: v for k, v in meta.items()})
         self.book.update({self.columns[k]: None for k in (clear_flags or {})})
 
-    def refresh(self, ids):
+    def refresh(self, ids, provider=None):
+        self.providers.append(provider)
         self.refreshes += 1
         self.book.update(self.refreshed)
 
@@ -173,7 +193,12 @@ class RefreshedTitle(unittest.TestCase):
     def test_requested_work_is_accepted(self):
         g = LiveBook(self.CENTAUR, {"title": "The Death of the Centaur", "cover_updated_on": "b"})
         self.assertTrue(self._heal(g)["ok"])
-        self.assertEqual(g.refreshes, 1)
+        self.assertEqual(g.providers, ["Hardcover"])
+
+    def test_book_with_an_isbn_asks_every_provider(self):
+        g = LiveBook(self.CENTAUR, {"title": "T", "cover_updated_on": "b"})
+        self._run(g, heal.heal_book, TARGET, "1", "s", dry_run=False, title="T")
+        self.assertEqual(g.providers, [None])
 
     def test_refresh_that_never_lands_can_be_retried(self):
         g = LiveBook(self.CENTAUR, {})
