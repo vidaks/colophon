@@ -35,7 +35,7 @@ Booklore-based servers match book editions by ISBN and retrieve details from an 
 1. Send a `PUT /books/{id}/metadata` request to set the ISBN-13 and Hardcover IDs, and lock those fields.
 2. Trigger a `REFRESH_METADATA` job with the `REPLACE_ALL` mode and cover refresh enabled.
 
-The server then repopulates all remaining metadata from the locked edition. When Hardcover has no ISBN for a work, Colophon clears the stored ISBNs and locks them empty, because the server looks up a stored ISBN before the Hardcover ID. If `resolve` or a `series-audit` refresh brings back a different title than expected, Colophon restores the previous metadata and records the update as failed.
+The server then repopulates all remaining metadata from the locked edition. When Hardcover has no ISBN for a work, Colophon clears the stored ISBNs and locks them empty, because the server looks up a stored ISBN before the Hardcover ID. If `resolve` or a `series-audit` refresh brings back a different title than expected, Colophon puts the recorded title, series and identifiers back and logs the update as failed.
 
 ## Requirements
 

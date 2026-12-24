@@ -169,7 +169,9 @@ def render_summary(res):
     if rs:
         props = rs["proposals"]
         applied = [p for p in props if p.get("applied")]
-        proposed = [p for p in props if p["action"] == "propose" and not p.get("applied")]
+        refused = [p for p in props if p.get("wrong_work")]
+        proposed = [p for p in props if p["action"] == "propose" and not p.get("applied")
+                    and not p.get("wrong_work")]
         none = [p for p in props if p["action"] == "none"]
         err = [p for p in props if p["action"] == "error"]
         skipped = rs.get("skipped", [])
@@ -179,6 +181,8 @@ def render_summary(res):
         for p in applied:
             L.append(f"  + book {p['book_id']} {p['title']!r} → {p.get('chosen_title')!r} "
                      f"(conf {p.get('confidence')})")
+        for p in refused:
+            L.append(f"  - book {p['book_id']} {p['title']!r} not changed: {p['apply_error']}")
         # New + standing below-threshold matches are the actionable items (human nudge).
         standing = [(p["book_id"], p.get("title"), p.get("chosen_title"), p.get("confidence"))
                     for p in proposed]
@@ -209,7 +213,7 @@ def render_summary(res):
         smis = len(cats.get("series-mismatch", []))
         L.append(f"Series (numbering + grouping): {sa['total']} scanned "
                  f"({sa.get('cached', 0)} cached) · {sa['healed']} healed · "
-                 f"{sa.get('regrouped', 0)} regrouped · {smis} series-mismatch → resolver · {sa['errors']} errors"
+                 f"{sa.get('regrouped', 0)} regrouped · {smis} series-mismatch · {sa['errors']} errors"
                  + ("  ABORTED (circuit-breaker)" if sa.get("errors", 0) >= series_audit.ABORT_ERRORS else ""))
         for k in ("stale-refresh", "number-mismatch", "number-missing",
                   "series-name-missing", "series-name-variant"):

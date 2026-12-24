@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from colophon import audit, resolver
+from colophon import audit, maintain, resolver
 
 _BOOK = {"book_id": 1, "title": "X", "authors": "Y"}
 
@@ -113,6 +113,16 @@ class RefusedHeal(unittest.TestCase):
             self.assertEqual(heal_book.call_args.kwargs["title"], "X")
             self.assertFalse(out["proposals"][0]["applied"])
             self.assertEqual(store.skip_put.call_count, remembered, error)
+            if remembered:
+                self.assertEqual(store.skip_put.call_args.args[3], "refused")
+
+    def test_digest_does_not_suggest_applying_it(self):
+        p = {**_propose(0.95), "applied": False, "wrong_work": True, "apply_error": "refresh returned 'Z'"}
+        text = maintain.render_summary({
+            "ts": "t", "apply": True, "ok": False, "aborted": False, "backfill": None,
+            "resolve": {"proposals": [p], "skipped": [{"book_id": 2, "action": "refused"}]}})
+        self.assertIn("not changed: refresh returned 'Z'", text)
+        self.assertNotIn("Below-threshold", text)
 
 
 if __name__ == "__main__":

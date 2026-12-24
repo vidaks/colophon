@@ -86,7 +86,8 @@ def _record_skip(store, book, p):
         store.skip_put(book["book_id"], book.get("title"), fp, "none",
                        reason=p.get("reason"), conf=p.get("confidence"))
     elif p["action"] == "propose":                  # below the auto-apply gate, or refused by the title check
-        store.skip_put(book["book_id"], book.get("title"), fp, "propose-below",
+        store.skip_put(book["book_id"], book.get("title"), fp,
+                       "refused" if p.get("wrong_work") else "propose-below",
                        reason=p.get("apply_error") or p.get("reason"), conf=p.get("confidence"),
                        chosen_id=p.get("chosen_id"), chosen_title=p.get("chosen_title"),
                        isbn=p.get("isbn"))
