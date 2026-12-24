@@ -60,5 +60,60 @@ class Escalation(unittest.TestCase):
         self.assertIsNone(out["proposals"][0]["source"])
 
 
+_CANDIDATE = {"hcid": 5, "title": "X", "authors": ["Y"], "users_count": 9, "pages": 1,
+              "release_year": 2000, "compilation": False, "series_names": []}
+
+
+class ChosenBookLookup(unittest.TestCase):
+    def _resolve(self, **book_by_id):
+        with mock.patch.object(resolver, "_search_candidates", return_value=[_CANDIDATE]), \
+             mock.patch.object(resolver.anthropic, "adjudicate",
+                               return_value={"chosen_id": "5", "confidence": 0.95, "reason": "r"}), \
+             mock.patch.object(resolver.hardcover, "book_by_id", **book_by_id):
+            return resolver.resolve(_BOOK)
+
+    def test_failed_lookup_is_an_error_not_a_proposal(self):
+        self.assertEqual(self._resolve(side_effect=RuntimeError("429"))["action"], "error")
+
+    def test_unknown_id_is_no_match(self):
+        self.assertEqual(self._resolve(return_value=None)["action"], "none")
+
+    def test_work_without_an_isbn_is_still_proposed(self):
+        p = self._resolve(return_value={"hcid": 5, "title": "X", "authors": ["Y"], "isbn": None, "slug": "x"})
+        self.assertEqual((p["action"], p["chosen_title"], p["isbn"]), ("propose", "X", None))
+
+
+class ColophonIsbn(unittest.TestCase):
+    def _resolve(self, opf_title):
+        other = {"hcid": 77, "title": "Other Book", "authors": ["Y"], "isbn": "9780000000002", "slug": "o"}
+        sig = {"opf_isbns": [], "colophon_isbns": ["9780000000002"], "colophon_text": "t", "opf_title": opf_title}
+        with mock.patch.object(resolver.hardcover, "book_by_isbn", return_value=other), \
+             mock.patch.object(resolver, "_search_candidates", return_value=[]):
+            return resolver.resolve(_BOOK, file_signals=sig)
+
+    def test_isbn_of_another_title_is_ignored(self):
+        self.assertEqual(self._resolve("X")["action"], "none")
+        self.assertEqual(self._resolve(None)["action"], "none")
+
+    def test_isbn_with_the_file_title_is_used(self):
+        p = self._resolve("Other Book")
+        self.assertEqual((p["action"], p["chosen_id"], p["source"]), ("propose", "77", "epub-colophon-isbn"))
+
+
+class RefusedHeal(unittest.TestCase):
+    def test_wrong_work_is_remembered_and_a_slow_refresh_is_not(self):
+        for error, remembered in ((resolver.WrongWorkError("refresh returned 'Z'"), 1),
+                                  (RuntimeError("timeout"), 0)):
+            store = mock.Mock(**{"skip_map.return_value": {}, "new_run_id.return_value": "run-t"})
+            with mock.patch.object(audit, "all_books", return_value=[_BOOK]), \
+                 mock.patch.object(resolver, "assert_preconditions"), \
+                 mock.patch.object(resolver, "resolve", return_value=_propose(0.95)), \
+                 mock.patch.object(resolver, "heal_book", side_effect=error) as heal_book:
+                out = resolver.run_resolve(book_ids=[1], apply=True, g=object(), store=store)
+            self.assertEqual(heal_book.call_args.kwargs["title"], "X")
+            self.assertFalse(out["proposals"][0]["applied"])
+            self.assertEqual(store.skip_put.call_count, remembered, error)
+
+
 if __name__ == "__main__":
     unittest.main()

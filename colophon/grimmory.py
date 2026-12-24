@@ -106,8 +106,11 @@ class Grimmory:
         return resp
 
     def put_identity(self, book_id, isbn=None, hcid=None, slug=None):
-        """Set + LOCK the identity fields (the proven heal write)."""
-        meta = {}
+        """Set + LOCK the identity fields (the proven heal write).
+
+        An hcid without an ISBN identifies a work that has none, so the stored ISBNs
+        are cleared and locked empty."""
+        meta, clear = {}, None
         if isbn is not None:
             meta["isbn13"] = isbn
             meta["isbn13Locked"] = True
@@ -119,23 +122,22 @@ class Grimmory:
             meta["hardcoverIdLocked"] = True
         if not meta:
             raise GrimmoryError("put_identity needs an isbn or hcid")
-        return self.put_metadata(book_id, meta)
+        if isbn is None and hcid is not None:
+            # The server looks up a stored ISBN before the locked id, so an ISBN from
+            # another work would decide what the refresh fetches.
+            clear = {"isbn13": True, "isbn10": True}
+            meta["isbn13Locked"] = meta["isbn10Locked"] = True
+        return self.put_metadata(book_id, meta, clear_flags=clear)
 
-    def put_series(self, book_id, series_name=None, series_number=None, clear_series=False):
-        """Update or clear series fields directly via REST metadata PUT."""
-        if clear_series:
-            return self.put_metadata(
-                book_id,
-                {},
-                clear_flags={"seriesName": True, "seriesNumber": True, "seriesTotal": True},
-            )
+    def put_series(self, book_id, series_name=None, series_number=None):
+        """Update series fields directly via REST metadata PUT."""
         meta = {}
         if series_name is not None:
             meta["seriesName"] = series_name
         if series_number is not None:
             meta["seriesNumber"] = float(series_number)
         if not meta:
-            raise GrimmoryError("put_series needs series_name, series_number, or clear_series=True")
+            raise GrimmoryError("put_series needs series_name or series_number")
         return self.put_metadata(book_id, meta)
 
     def refresh(self, book_ids, refresh_covers=True, replace_mode="REPLACE_ALL"):
@@ -195,7 +197,7 @@ SNAPSHOT_COLS = [
     "title", "subtitle", "series_name", "series_number", "series_total",
     "isbn_13", "isbn_10", "hardcover_book_id", "hardcover_id", "page_count",
     "language", "cover_updated_on",
-    "isbn_13_locked", "hardcover_book_id_locked", "hardcover_id_locked",
+    "isbn_13_locked", "isbn_10_locked", "hardcover_book_id_locked", "hardcover_id_locked",
     "series_name_locked", "series_number_locked",
 ]
 

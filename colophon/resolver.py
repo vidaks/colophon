@@ -12,7 +12,7 @@ import re
 import time
 
 from . import anthropic, audit, epub, grimmory, hardcover, matcher
-from .heal import assert_preconditions, heal_book
+from .heal import WrongWorkError, assert_preconditions, heal_book
 
 _NOISE_BRACKETS = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
 
@@ -79,15 +79,15 @@ def _record_skip(store, book, p):
     if p.get("applied"):
         store.skip_clear(book["book_id"])          # resolved — no longer unresolvable
         return
-    if p.get("apply_error") or p["action"] == "error":
+    if p["action"] == "error" or (p.get("apply_error") and not p.get("wrong_work")):
         return                                      # transient failure — retry next run
     fp = _fingerprint(book)
     if p["action"] == "none":
         store.skip_put(book["book_id"], book.get("title"), fp, "none",
                        reason=p.get("reason"), conf=p.get("confidence"))
-    elif p["action"] == "propose":                  # matched, but below the auto-apply gate
+    elif p["action"] == "propose":                  # below the auto-apply gate, or refused by the title check
         store.skip_put(book["book_id"], book.get("title"), fp, "propose-below",
-                       reason=p.get("reason"), conf=p.get("confidence"),
+                       reason=p.get("apply_error") or p.get("reason"), conf=p.get("confidence"),
                        chosen_id=p.get("chosen_id"), chosen_title=p.get("chosen_title"),
                        isbn=p.get("isbn"))
 
@@ -118,10 +118,11 @@ SCHEMA = {
 }
 
 
-def _resolve_by_isbn(bid, title, authors, isbns):
-    """Deterministic: an OPF ISBN that resolves to a same-author Hardcover book needs
+def _resolve_by_isbn(bid, title, authors, isbns, origin="OPF", source="epub-opf", file_title=None):
+    """Deterministic: a file ISBN that resolves to a same-author Hardcover book needs
     no LLM. Heals to the exact edition (the ISBN-13 from the file) when valid, else the
-    book's canonical ISBN. Returns a propose dict (source=epub-opf) or None."""
+    book's canonical ISBN. With file_title, the book must carry that title too.
+    Returns a propose dict or None."""
     for isbn in isbns:
         try:
             cand = hardcover.book_by_isbn(isbn)
@@ -131,14 +132,16 @@ def _resolve_by_isbn(bid, title, authors, isbns):
             continue
         if authors and not matcher._title_match(authors, ", ".join(cand.get("authors") or [])):
             continue
+        if file_title is not None and not matcher._title_match_strict(cand.get("title"), file_title):
+            continue
         isbn13 = isbn if (len(isbn) == 13 and isbn.isdigit()) else cand.get("isbn")
         if not isbn13:
             continue
-        return {"book_id": bid, "title": title, "action": "propose", "source": "epub-opf",
+        return {"book_id": bid, "title": title, "action": "propose", "source": source,
                 "chosen_id": str(cand["hcid"]), "chosen_title": cand.get("title"),
                 "authors": cand.get("authors"),
                 "isbn": isbn13, "slug": cand.get("slug"), "confidence": 0.97,
-                "is_set": None, "reason": f"OPF ISBN {isbn} → {cand.get('title')!r}"}
+                "is_set": None, "reason": f"{origin} ISBN {isbn} → {cand.get('title')!r}"}
     return None
 
 
@@ -159,13 +162,18 @@ def resolve(book, file_signals=None):
     """book: {book_id, title, authors, hcid, ...}. Returns a proposal dict.
 
     With file_signals (from epub.inspect): a real OPF ISBN that resolves to a
-    same-author Hardcover book short-circuits the LLM (source=epub-opf); otherwise the
-    colophon text is folded into the adjudication prompt as extra evidence."""
+    same-author Hardcover book short-circuits the LLM (source=epub-opf). An ISBN printed
+    on the colophon page does the same only when its book has the file's own OPF title;
+    otherwise the colophon text is folded into the adjudication prompt as extra evidence."""
     bid, title, authors = book["book_id"], book["title"], book.get("authors", "")
     if file_signals:
-        isbns = list(dict.fromkeys(
-            (file_signals.get("opf_isbns") or []) + (file_signals.get("colophon_isbns") or [])))
-        sc = _resolve_by_isbn(bid, title, authors, isbns)
+        sc = _resolve_by_isbn(bid, title, authors, file_signals.get("opf_isbns") or [])
+        # Back matter that lists the author's other books prints their ISBNs, so a
+        # colophon ISBN alone does not say which book this file is.
+        opf_title = file_signals.get("opf_title")
+        if not sc and opf_title:
+            sc = _resolve_by_isbn(bid, title, authors, file_signals.get("colophon_isbns") or [],
+                                  origin="colophon", source="epub-colophon-isbn", file_title=opf_title)
         if sc:
             return sc
     cands = _search_candidates(title, authors)
@@ -192,17 +200,20 @@ def resolve(book, file_signals=None):
     if chosen not in valid_ids:  # NONE or a hallucinated id → no proposal
         return {"book_id": bid, "title": title, "action": "none", "confidence": conf,
                 "reason": reason or "Haiku: no confident match"}
-    detail = None
     try:
         detail = hardcover.book_by_id(chosen)
-    except Exception:
-        pass
+    except Exception as e:
+        return {"book_id": bid, "title": title, "action": "error",
+                "reason": f"lookup of chosen hcid {chosen} failed: {str(e)[:100]}"}
+    if not detail:
+        return {"book_id": bid, "title": title, "action": "none", "confidence": conf,
+                "reason": f"chosen hcid {chosen} not found in Hardcover"}
     return {
         "book_id": bid, "title": title, "action": "propose", "chosen_id": chosen,
-        "chosen_title": (detail or {}).get("title") or next(c["title"] for c in catalog if c["id"] == chosen),
-        "authors": ((detail or {}).get("authors")
+        "chosen_title": detail.get("title") or next(c["title"] for c in catalog if c["id"] == chosen),
+        "authors": (detail.get("authors")
                     or next((c["authors"] for c in catalog if c["id"] == chosen), None)),
-        "isbn": (detail or {}).get("isbn"), "slug": (detail or {}).get("slug"),
+        "isbn": detail.get("isbn"), "slug": detail.get("slug"),
         "confidence": conf, "is_set": d.get("is_set"), "reason": reason,
         "source": "epub-colophon" if colophon else None,
     }
@@ -249,11 +260,13 @@ def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=No
                 if (p2.get("confidence") or 0) > (p.get("confidence") or 0):
                     p = p2
         if (apply and p["action"] == "propose"
-                and (p.get("confidence") or 0) >= min_conf
-                and (p.get("isbn") or p.get("chosen_id"))):
+                and (p.get("confidence") or 0) >= min_conf):
             try:
-                heal_book(g, store, run_id, b["book_id"], p.get("isbn"), p["chosen_id"], p["slug"], dry_run=False)
+                heal_book(g, store, run_id, b["book_id"], p.get("isbn"), p["chosen_id"], p["slug"],
+                          dry_run=False, title=p.get("chosen_title"))
                 p["applied"] = True
+            except WrongWorkError as e:
+                p.update(applied=False, apply_error=str(e)[:200], wrong_work=True)
             except Exception as e:
                 p["applied"], p["apply_error"] = False, str(e)[:100]
         if apply and store:

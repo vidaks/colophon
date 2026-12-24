@@ -23,8 +23,8 @@ Fixing these issues by editing individual text fields by hand takes time and eas
 - **Backfill:** Finds books that already have a Hardcover ID but lack a valid ISBN. It fetches the canonical ISBN, locks the record, and triggers a refresh.
 - **Enrich:** Triggers initial metadata lookups for newly imported books that lack a provider ID. Books that fail to match after several attempts are marked as stuck and listed in a summary report for manual review.
 - **Resolve:** Identifies books where the local title disagrees with the current provider match. Colophon searches Hardcover for candidates and can use a language model (such as Claude Haiku) to select the correct edition from the returned results. Updates only apply when the match meets a high confidence threshold.
-- **Series audit:** Compares series titles and volume numbers against Hardcover series data. It corrects missing or mismatched volume numbers, converges unlocked variant and alternate series names directly, clears bogus series on standalones, and refreshes stalled locked records.
-- **Duplicate cleanup (`dedup`):** Groups duplicate copies across formats and editions (normalizing `Last, First` vs `First Last` authors), keeps the copy with active reading progress or the best format and largest file size, and prunes redundant secondary files attached to multi-file books via the REST API only when run with `--apply` and `COLOPHON_ALLOW_DELETE=1`.
+- **Series audit:** Compares series titles and volume numbers against Hardcover series data. It corrects missing or mismatched volume numbers, converges unlocked variant and alternate series names directly, and refreshes a locked record whose title is out of date when its series and number agree with Hardcover. A series that Hardcover does not link to the book is reported and kept.
+- **Duplicate cleanup (`dedup`):** Groups duplicate copies across formats and editions (normalizing `Last, First` vs `First Last` authors) and keeps the copy with active reading progress or the best format and largest file size. Copies in different languages or with different volume numbers are kept, and so is any copy with reading data or on a shelf. A secondary file is redundant only when its name has the same title and numbers as the primary file. Pruning needs `--apply` and `COLOPHON_ALLOW_DELETE=1`.
 - **Upcoming sequels (`upcoming`):** Scans owned series against Hardcover on a 24-hour TTL, tracks upcoming missing entries in SQLite, and sends one notification via `COLOPHON_NOTIFY_CMD` when a tracked sequel reaches its release date.
 - **Oversight:** Inspects the changelog weekly to detect repeated updates to the same book or elevated error rates. It sends an email notification only if an issue requires attention.
 
@@ -35,7 +35,7 @@ Booklore-based servers match book editions by ISBN and retrieve details from an 
 1. Send a `PUT /books/{id}/metadata` request to set the ISBN-13 and Hardcover IDs, and lock those fields.
 2. Trigger a `REFRESH_METADATA` job with the `REPLACE_ALL` mode and cover refresh enabled.
 
-The server then repopulates all remaining metadata from the locked edition.
+The server then repopulates all remaining metadata from the locked edition. When Hardcover has no ISBN for a work, Colophon clears the stored ISBNs and locks them empty, because the server looks up a stored ISBN before the Hardcover ID. If `resolve` or a `series-audit` refresh brings back a different title than expected, Colophon restores the previous metadata and records the update as failed.
 
 ## Requirements
 

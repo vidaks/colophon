@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from colophon import heal
+from colophon.grimmory import Grimmory
 from colophon.store import Store
 
 TARGET = "9780000000000"
@@ -85,7 +86,6 @@ class RevertCoversFailedWrites(unittest.TestCase):
 
 class PutMetadataReplaceMode(unittest.TestCase):
     def test_put_metadata_defaults_to_replace_when_provided(self):
-        from colophon.grimmory import Grimmory
         g = Grimmory.__new__(Grimmory)
         calls = []
         g._call = lambda method, path, body=None: (calls.append((method, path, body)) or (200, "{}"))
@@ -95,6 +95,108 @@ class PutMetadataReplaceMode(unittest.TestCase):
         self.assertEqual(method, "PUT")
         self.assertIn("replaceMode=REPLACE_WHEN_PROVIDED", path)
         self.assertEqual(body["metadata"], {"seriesName": "Dune", "seriesNumber": 1.0})
+
+
+class PutIdentityWithoutIsbn(unittest.TestCase):
+    def _put(self, *args):
+        g = Grimmory.__new__(Grimmory)
+        calls = []
+        g._call = lambda method, path, body=None: (calls.append(body) or (200, "{}"))
+        g.put_identity(5, *args)
+        return calls[0]
+
+    def test_clears_and_locks_both_isbns(self):
+        body = self._put(None, "1171070", "slug")
+        self.assertEqual(body["clearFlags"], {"isbn13": True, "isbn10": True})
+        self.assertTrue(body["metadata"]["isbn13Locked"])
+        self.assertTrue(body["metadata"]["isbn10Locked"])
+
+    def test_isbn_heal_clears_nothing(self):
+        self.assertEqual(self._put(TARGET, "1", "s")["clearFlags"], {})
+
+
+class LiveBook:
+    """A server stand-in: `refreshed` is what a metadata refresh turns the book into."""
+
+    def __init__(self, book, refreshed):
+        self.book, self.refreshed, self.refreshes = dict(book), refreshed, 0
+        self.columns = {k: c for k, c in heal._RESTORED_FIELDS + heal._RESTORED_LOCKS}
+
+    def put_identity(self, bid, isbn, hcid, slug):
+        self.book.update(isbn_13=isbn, hardcover_book_id=hcid, hardcover_id=slug, isbn_13_locked=1)
+
+    def put_metadata(self, bid, meta, clear_flags=None):
+        self.book.update({self.columns[k]: v for k, v in meta.items()})
+        self.book.update({self.columns[k]: None for k in (clear_flags or {})})
+
+    def refresh(self, ids):
+        self.refreshes += 1
+        self.book.update(self.refreshed)
+
+    def snapshot(self, bid):
+        return dict(self.book)
+
+
+class RefreshedTitle(unittest.TestCase):
+    CENTAUR = {"title": "Death Of The Centaur", "subtitle": None, "isbn_13": "9783453156395",
+               "isbn_13_locked": 0, "hardcover_book_id": "2189648", "hardcover_id": "orphans",
+               "series_name": "Hyperion Cantos", "series_number": 4.5, "page_count": 46,
+               "cover_updated_on": "a"}
+    WRONG = {"title": "The Fall of Hyperion", "series_number": 2, "page_count": 530, "cover_updated_on": "b"}
+
+    def setUp(self):
+        self.store = Store(path=os.path.join(tempfile.mkdtemp(), "t.db"))
+
+    def _patched(self, g):
+        return (mock.patch.object(heal, "snapshot", side_effect=g.snapshot),
+                mock.patch.object(heal, "wait_for_change", side_effect=lambda bid, sig: g.snapshot(bid)),
+                mock.patch.object(heal.time, "sleep"))
+
+    def _run(self, g, fn, *args, **kw):
+        a, b, c = self._patched(g)
+        with a, b, c:
+            return fn(g, self.store, "run-t", 922, *args, **kw)
+
+    def _heal(self, g):
+        return self._run(g, heal.heal_book, None, "1171070", "the-death-of-the-centaur",
+                         dry_run=False, title="The Death of the Centaur")
+
+    def test_another_work_is_refused_and_the_book_restored(self):
+        g = LiveBook(self.CENTAUR, self.WRONG)
+        with self.assertRaises(heal.WrongWorkError):
+            self._heal(g)
+        for col in ("title", "isbn_13", "hardcover_book_id", "series_number", "page_count"):
+            self.assertEqual(g.book[col], self.CENTAUR[col], col)
+        self.assertFalse(g.book["isbn_13_locked"])
+        self.assertFalse(self.store.recent(1)[0]["ok"])
+
+    def test_requested_work_is_accepted(self):
+        g = LiveBook(self.CENTAUR, {"title": "The Death of the Centaur", "cover_updated_on": "b"})
+        self.assertTrue(self._heal(g)["ok"])
+        self.assertEqual(g.refreshes, 1)
+
+    def test_refresh_that_never_lands_can_be_retried(self):
+        g = LiveBook(self.CENTAUR, {})
+        with self.assertRaises(heal.ConvergenceError) as caught:
+            self._heal(g)
+        self.assertNotIsInstance(caught.exception, heal.WrongWorkError)
+        self.assertEqual(g.book["hardcover_book_id"], "2189648")
+
+    def test_failed_restore_is_reported(self):
+        g = LiveBook(self.CENTAUR, self.WRONG)
+        g.put_metadata = mock.Mock(side_effect=RuntimeError("server down"))
+        with self.assertRaisesRegex(heal.WrongWorkError, "restoring the previous metadata failed: server down"):
+            self._heal(g)
+
+    def test_refresh_is_recorded_and_revert_restores_the_title(self):
+        book = {**self.CENTAUR, "title": "Łańcuch dowodzenia"}
+        g = LiveBook(book, {"title": "Chains of Command", "cover_updated_on": "b"})
+        self._run(g, heal.heal_refresh, title="Chains of Command")
+        self.assertEqual(self.store.recent(1)[0]["action"], "heal-refresh")
+        a, b, c = self._patched(g)
+        with a, b, c:
+            heal.revert_run(g, self.store, "run-t", dry_run=False)
+        self.assertEqual(g.book["title"], "Łańcuch dowodzenia")
 
 
 if __name__ == "__main__":

@@ -211,7 +211,7 @@ def render_summary(res):
                  f"({sa.get('cached', 0)} cached) · {sa['healed']} healed · "
                  f"{sa.get('regrouped', 0)} regrouped · {smis} series-mismatch → resolver · {sa['errors']} errors"
                  + ("  ABORTED (circuit-breaker)" if sa.get("errors", 0) >= series_audit.ABORT_ERRORS else ""))
-        for k in ("stale-refresh", "series-bogus", "number-mismatch", "number-missing",
+        for k in ("stale-refresh", "number-mismatch", "number-missing",
                   "series-name-missing", "series-name-variant"):
             for rec in cats.get(k, []):
                 if rec.get("applied"):

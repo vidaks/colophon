@@ -6,6 +6,7 @@ directly. The grouping (series-name-missing) path is the new surface (Symptom 1)
 """
 import time
 import unittest
+from unittest import mock
 
 from colophon import maintain, series_audit
 
@@ -198,24 +199,32 @@ class AuditOne(unittest.TestCase):
         self.assertEqual(cat, "series-name-variant")
         self.assertEqual(fix, (series_audit.DIRECT_SERIES, "The Stormlight Archive", 1))
 
-    def test_series_bogus_cleared_for_standalone(self):
-        _stub_lookup({"100": {"title": "Deep End", "series": None, "position": None,
-                              "isbn": "9780593550441"}})
-        b = _row(title="Deep End", series_name="Deep Foundations", series_number="2002",
-                 isbn="9780593550441")
+    def test_series_unknown_to_hardcover_is_kept(self):
+        _stub_lookup({"100": {"title": "Saturation Point", "series": None, "position": None,
+                              "isbn": "9781837861743"}})
+        b = _row(title="Saturation Point", series_name="Terrible Worlds: Transformations",
+                 series_number="1", isbn="9781837861743")
         cat, _, fix = series_audit.audit_one(b, {})
-        self.assertEqual(cat, "series-bogus")
-        self.assertEqual(fix, (series_audit.CLEAR_SERIES, None, None))
+        self.assertEqual(cat, "series-unconfirmed")
+        self.assertIsNone(fix)
 
-    def test_stale_locked_title_triggers_refresh_all(self):
+    def _locked(self, **kw):
         _stub_lookup({"100": {"title": "Chains of Command", "series": "Frontlines",
                               "position": 4, "isbn": "9781503950320"}})
-        b = _row(title="Łańcuch dowodzenia", series_name="Frontlines", series_number="4",
-                 isbn="9781503950320")
+        b = _row(title="Łańcuch dowodzenia", isbn="9781503950320", **kw)
         b["isbn_locked"] = True
-        cat, _, fix = series_audit.audit_one(b, {})
+        return series_audit.audit_one(b, {})
+
+    def test_stale_locked_title_refreshes_when_the_series_agrees(self):
+        cat, _, fix = self._locked(series_name="Frontlines", series_number="4")
         self.assertEqual(cat, "stale-refresh")
-        self.assertEqual(fix, (series_audit.REFRESH_ALL, "100"))
+        self.assertEqual(fix, (series_audit.REFRESH_ALL, "Chains of Command"))
+
+    def test_locked_title_without_series_agreement_is_reported_only(self):
+        for kw in ({"series_name": "Frontlines", "series_number": "5"},
+                   {"series_name": "Dune", "series_number": "4"}, {"series_name": "Frontlines"}, {}):
+            cat, _, fix = self._locked(**kw)
+            self.assertEqual((cat, fix), ("series-mismatch", None), kw)
 
     def test_shared_hcid_misseed_routes_to_series_mismatch(self):
         _stub_lookup({"470676": {"title": "Shards of Earth", "series": "The Final Architecture",
@@ -392,6 +401,27 @@ class VerdictCache(unittest.TestCase):
         series_audit.run(store=store)
         self.assertEqual(len(self.lookups), 1)
         self.assertEqual(store.deletes, [])       # overwritten by a fresh put, not deleted
+
+
+class StaleRefreshRun(unittest.TestCase):
+    """A refresh that returns another title is not repeated on every run."""
+
+    def test_refused_refresh_is_cached(self):
+        db = lambda sql: ("" if "series_name IS NULL OR" in sql else  # noqa: E731
+                          "9\tStary\t100\tDune\t5\t9780441013593\t0\t0\t1")
+        store = _FakeStore()
+        with mock.patch.object(series_audit.grimmory, "_db", db), \
+             mock.patch.object(series_audit, "assert_preconditions"), \
+             mock.patch.object(series_audit.audit, "_book_by_id", return_value={
+                 "title": "Dune", "series": "Dune", "position": 5, "isbn": "9780441013593"}), \
+             mock.patch.object(series_audit, "heal_refresh",
+                               side_effect=series_audit.WrongWorkError("refresh returned 'Z'")) as refresh:
+            first = series_audit.run(limit=5, apply=True, g=object(), store=store)
+            second = series_audit.run(limit=5, apply=True, g=object(), store=store)
+        self.assertEqual(refresh.call_count, 1)
+        self.assertEqual(first["healed"], 0)
+        self.assertIn("refresh returned", first["categories"]["stale-refresh"][0]["apply_error"])
+        self.assertEqual(second["cached"], 1)
 
 
 class VerdictCacheDuplicates(unittest.TestCase):

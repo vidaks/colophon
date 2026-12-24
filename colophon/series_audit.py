@@ -20,6 +20,8 @@ Categories:
   no-position         : provider record specifies no position                         -> leave
   no-series           : standalone title not in any series                            -> leave
   no-hcid             : in a series locally but lacks provider ID                     -> leave
+  series-unconfirmed  : in a series locally, Hardcover links the book to none         -> leave
+  stale-refresh       : locked identity and series agree, title does not              -> refresh
   number-ok           : local series number matches provider position
 
 The `series-name-missing` path (Symptom 1 — owned books that fall out of their
@@ -44,7 +46,7 @@ import time
 from collections import defaultdict
 
 from . import audit, grimmory, hardcover, matcher
-from .heal import assert_preconditions, heal_book, heal_series
+from .heal import WrongWorkError, assert_preconditions, heal_book, heal_refresh, heal_series
 
 ABORT_ERRORS = 3
 # Per-run cap on the ungrouped (null series_name) survey. Sized to cover the whole
@@ -57,7 +59,6 @@ UNGROUPED_LIMIT = 250
 REFRESH_MISSING = "refresh-missing"
 REFRESH_ALL = "refresh-all"
 DIRECT_SERIES = "direct-series"
-CLEAR_SERIES = "clear-series"
 
 # Verdict cache: settled (non-actionable) verdicts are cached so the sweep stops
 # re-querying Hardcover for unchanged books — which is what lets the schedule run
@@ -66,7 +67,7 @@ CLEAR_SERIES = "clear-series"
 # with no cross-book dependency are cached (dup-overlap is excluded — it is decided
 # from the shared-hcid count, which a different book can change).
 SERIES_VERDICT_TTL_DAYS = float(os.environ.get("COLOPHON_SERIES_VERDICT_TTL_DAYS", "14"))
-_CACHEABLE = {"number-ok", "no-series", "no-position", "no-hcid", "alt-series"}
+_CACHEABLE = {"number-ok", "no-series", "no-position", "no-hcid", "alt-series", "series-unconfirmed"}
 
 def _as_float(s):
     try:
@@ -126,6 +127,17 @@ def _matching_membership(cand, series_name):
     return None
 
 
+def _series_agrees(b, cand):
+    """True when grimmory's series and number are one of the book's Hardcover memberships."""
+    number = _as_float(b["series_number"])
+    if number is None or not matcher._norm(b["series_name"]):
+        return False
+    series, position = _resolve_membership(cand)
+    memberships = [{"series": series, "position": position}] + (cand.get("memberships") or [])
+    return any(matcher._norm(m.get("series")) == matcher._norm(b["series_name"])
+               and _as_float(m.get("position")) == number for m in memberships)
+
+
 def _rename_target(b):
     """The exact series name a surfaced (manual) book should be renamed TO, so the digest
     can give a verbatim 'rename FROM → TO' instruction instead of prose. Mirrors audit_one's
@@ -166,9 +178,13 @@ def audit_one(b, hcid_counts, hcid_titles=None):
                     None)
         return "dup-overlap", f"hcid {hcid} shared with another owned book (duplicate)", None
     if b.get("isbn_locked") and cand.get("title") and not matcher._title_match(b["title"], cand["title"]):
+        if not _series_agrees(b, cand):
+            return ("series-mismatch",
+                    f"locked hcid {hcid} is {cand['title']!r}, not {b['title']!r}, and the series "
+                    f"does not corroborate it (manual)", None)
         return ("stale-refresh",
                 f"locked identity {hcid} title {b['title']!r} != {cand['title']!r} — refresh",
-                (REFRESH_ALL, hcid))
+                (REFRESH_ALL, cand["title"]))
     hc_series, hc_pos = _resolve_membership(cand)
     hc_isbn = cand.get("isbn")
     if not b["series_name"]:
@@ -198,9 +214,10 @@ def audit_one(b, hcid_counts, hcid_titles=None):
                     None)
         if b.get("name_locked"):
             return "alt-series", f"locked manual series {b['series_name']!r} (standalone in Hardcover)", None
-        return ("series-bogus",
-                f"standalone in Hardcover — clear bogus series {b['series_name']!r}",
-                (CLEAR_SERIES, None, None))
+        # Hardcover's series links are crowdsourced, so a missing one does not show that
+        # the book is a standalone.
+        return ("series-unconfirmed",
+                f"Hardcover links no series; keeping {b['series_name']!r}", None)
     clean_hc = hc_series.strip()
     if b["series_name"].strip() != clean_hc:
         member = _matching_membership(cand, b["series_name"])
@@ -271,7 +288,6 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
     cats = defaultdict(list)
     healed, regrouped, errors, cached_hits = 0, 0, 0, 0
     regroup = []       # (rec, book_id) — REPLACE_MISSING batch
-    refresh_all = []   # (rec, book_id) — REPLACE_ALL batch for stalled locked refreshes
     for b in sorted(books, key=lambda x: (x["series_name"], _as_float(x["series_number"]) or 0)):
         fp = _fingerprint(b)
         hit = verdict_cache.get(b["book_id"])
@@ -285,19 +301,21 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
             continue
         cat, reason, fix = audit_one(b, hcid_counts, hcid_titles)
         rec = {"book": b, "reason": reason, "fix": fix, "applied": False}
+        settled = fix is None and cat in _CACHEABLE
         if apply and fix and fix[0] == REFRESH_MISSING:
             regroup.append((rec, b["book_id"]))
-        elif apply and fix and fix[0] == REFRESH_ALL:
-            refresh_all.append((rec, b["book_id"]))
-        elif apply and fix and fix[0] in (DIRECT_SERIES, CLEAR_SERIES):
+        elif apply and fix and fix[0] in (DIRECT_SERIES, REFRESH_ALL):
             try:
-                if fix[0] == CLEAR_SERIES:
-                    heal_series(g, store, run_id, b["book_id"], clear_series=True, dry_run=False)
+                if fix[0] == REFRESH_ALL:
+                    heal_refresh(g, store, run_id, b["book_id"], title=fix[1])
                 else:
                     heal_series(g, store, run_id, b["book_id"], series_name=fix[1],
                                 series_number=fix[2], dry_run=False)
                 rec["applied"] = True
                 healed += 1
+            except WrongWorkError as e:  # another refresh returns the same title
+                rec["apply_error"] = str(e)[:200]
+                settled = True
             except Exception as e:  # noqa: BLE001 — log + circuit-break
                 rec["apply_error"] = str(e)[:100]
                 errors += 1
@@ -320,7 +338,7 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
                     break
         # Cache a settled, non-actionable verdict; drop any stale entry otherwise.
         if store:
-            if fix is None and cat in _CACHEABLE:
+            if settled:
                 store.series_verdict_put(b["book_id"], fp, cat, _verdict_expiry())
             elif hit:
                 store.series_verdict_delete(b["book_id"])
@@ -333,16 +351,6 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
             regrouped = len(regroup)
         except Exception as e:  # noqa: BLE001 — log; the heal work already happened
             for rec, _ in regroup:
-                rec["apply_error"] = str(e)[:100]
-            errors += 1
-    if apply and refresh_all:
-        try:
-            g.refresh([bid for _, bid in refresh_all], refresh_covers=True, replace_mode="REPLACE_ALL")
-            for rec, _ in refresh_all:
-                rec["applied"] = True
-            healed += len(refresh_all)
-        except Exception as e:  # noqa: BLE001
-            for rec, _ in refresh_all:
                 rec["apply_error"] = str(e)[:100]
             errors += 1
     if store:
@@ -364,13 +372,13 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
             "cached": cached_hits, "manual": manual, "apply": apply}
 
 
-_ORDER = ["manual", "stale-refresh", "series-bogus", "number-mismatch", "number-missing",
+_ORDER = ["manual", "stale-refresh", "number-mismatch", "number-missing",
           "series-name-missing", "series-name-variant",
-          "series-mismatch", "dup-overlap", "no-position", "no-series", "no-hcid", "alt-series",
+          "series-mismatch", "series-unconfirmed", "dup-overlap", "no-position", "no-series", "no-hcid", "alt-series",
           "error", "number-ok"]
 _LABEL = {"manual": "Unfixable — needs a manual fix / re-download",
           "stale-refresh": "Stale locked title (refreshable)",
-          "series-bogus": "Bogus series on standalone (clearable)",
+          "series-unconfirmed": "Series not linked on Hardcover (leave)",
           "number-mismatch": "Wrong number (heal-fixable)",
           "number-missing": "Missing number (heal-fixable)",
           "series-name-missing": "Ungrouped — missing series name (heal-fixable)",
