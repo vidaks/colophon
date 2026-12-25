@@ -233,7 +233,41 @@ class RefreshedTitle(unittest.TestCase):
         same = {"hardcover_book_id": "7", "isbn_13": None, "description": "Right"}
         self.assertEqual(heal._stale_details(same, None, 7), [])
         self.assertEqual(heal._stale_details({**same, "isbn_13": TARGET}, None, 7), ["description"])
-        self.assertEqual(heal._stale_details({**same, "hardcover_book_id": "8"}, TARGET, 7), [])
+        self.assertEqual(heal._stale_details({**same, "isbn_13": "9780000000002"}, TARGET, 7), [])
+        self.assertEqual(heal._stale_details(same, TARGET, None), [])
+
+    def test_details_of_another_entry_are_cleared_with_an_isbn_too(self):
+        # "The Best of Frank Herbert" kept the subtitle of "The Best of Frank Deford".
+        book = {**self.CENTAUR, "subtitle": "I'm Just Getting Started...", "publisher": "Heyne", "publisher_locked": 1}
+        for hcid in ("2189648", None):
+            g = LiveBook({**book, "hardcover_book_id": hcid}, {"title": "T", "page_count": 155})
+            self._run(g, heal.heal_book, TARGET, "1", "s", dry_run=False)
+            self.assertEqual([g.book[c] for c in ("subtitle", "page_count", "publisher")], [None, 155, "Heyne"])
+
+    def test_cleared_details_come_back_when_the_refresh_never_lands(self):
+        book = {**self.CENTAUR, "subtitle": "Roman", "description": "Text"}
+        for title in (None, book["title"]):  # a title the book already has does not show a refresh
+            g = LiveBook(book, {})
+            with self.assertRaises(heal.ConvergenceError) as caught:
+                self._run(g, heal.heal_book, TARGET, "1", "s", dry_run=False, title=title)
+            self.assertNotIsInstance(caught.exception, heal.WrongWorkError)
+            for col in ("subtitle", "description", "page_count", "isbn_13", "hardcover_book_id"):
+                self.assertEqual(g.book[col], book[col], col)
+            self.assertFalse(self.store.recent(1)[0]["ok"])
+
+    def test_cleared_details_come_back_when_the_server_fails(self):
+        book = {**self.CENTAUR, "subtitle": "Roman"}
+        g = LiveBook(book, {})
+        g.refresh = mock.Mock(side_effect=RuntimeError("server error 500"))
+        with self.assertRaisesRegex(RuntimeError, "server error 500"):
+            self._run(g, heal.heal_book, TARGET, "1", "s", dry_run=False)
+        self.assertEqual((g.book["subtitle"], g.book["hardcover_book_id"]), ("Roman", "2189648"))
+        self.assertIn("server error 500; previous metadata restored", self.store.recent(1)[0]["error"])
+
+    def test_a_refresh_that_brings_only_a_description_has_landed(self):
+        g = LiveBook({**self.CENTAUR, "description": "Old"}, {"description": "New"})
+        self.assertTrue(self._run(g, heal.heal_book, TARGET, "1", "s", dry_run=False)["ok"])
+        self.assertEqual(g.book["description"], "New")
 
     def test_refresh_that_never_lands_can_be_retried(self):
         g = LiveBook(self.CENTAUR, {})
