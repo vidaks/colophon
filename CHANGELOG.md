@@ -6,8 +6,31 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-25
+
+### Added
+- **Stronger model for hard matches:** With `COLOPHON_ESCALATION_MODEL` set, `resolve` asks a second model about each book the first one was unsure about, up to `COLOPHON_ESCALATION_DAILY` books a day (default 10). The model reads the EPUB's metadata, copyright page and opening pages and can search Hardcover. Its matches are only reported, with the `heal` command that applies each one, unless `COLOPHON_ESCALATION_APPLY=1`. Off by default.
+- **Duplicate pruning:** `dedup --apply` deletes redundant copies and secondary files when `COLOPHON_ALLOW_DELETE=1`. `maintain` prunes only when `COLOPHON_MAINTAIN_DEDUP=1` is set as well. A deletion cannot be reverted.
+- **Upcoming sequels:** `upcoming` tracks the volumes that are still to come in owned series and sends one notification when a volume reaches its release date.
+- **Language check in `verify`:** With `COLOPHON_ALLOWED_LANGUAGES` set, a file whose text is in another language is a mismatch.
+- **Books without an ISBN:** `heal` accepts a Hardcover ID alone. It then clears the stored ISBNs and is refused if the refreshed title does not match Hardcover's.
+- **Model choice:** `COLOPHON_MODEL` selects the model that `resolve` and `verify` use.
+
 ### Changed
 - **Adjudication model:** `resolve` and `verify` now use Claude Haiku 5.5 instead of Claude Haiku 4.5. It reports lower confidence for the same choice, so fewer matches pass the auto-apply threshold and more verifications return unverifiable. In a replay of 39 production prompts, no result passed a threshold that Haiku 4.5 had not passed.
+- **Translated editions:** The ISBN of an edition in a language outside `COLOPHON_ALLOWED_LANGUAGES` is no longer used. The default is English, so set this variable for a library in another language. Otherwise a heal clears the ISBN of a book that has only translated editions on Hardcover.
+- **Stuck books:** `resolve` also looks up the books that `enrich` marked as stuck. Its matches for them are only reported unless `COLOPHON_ESCALATION_APPLY=1`.
+- **Series audit:** Repairs series names and numbers directly, and keeps a series that Hardcover does not link to the book.
+- **Partial updates:** A metadata update keeps the fields, authors and tags it does not name.
+
+### Fixed
+- **Wrong book after a heal:** The server looks up a stored ISBN before the Hardcover ID, so a heal could fetch another work. Colophon now puts the old metadata back when a refresh returns another title, and clears the other book's details when a work has no ISBN.
+- **ISBN of another book in a file:** An ebook of a collection can carry the ISBN of its first book. `resolve` and `verify` now compare that book's title with the file's before they rely on the ISBN.
+- **False mismatches in `verify`:** Two Hardcover entries with the same title and author count as one book. An ISBN printed on the copyright page no longer proves a mismatch, and Danish and non-Latin text is accepted when its language is allowed.
+- **Search with a series name in the title:** `resolve` finds a book whose title starts with the name of its series.
+- **Quotes in metadata:** `heal` and `revert` no longer crash on a title, subtitle or series name with a double quote or backslash.
+- **Dry run of `enrich`:** No longer writes to the SQLite database.
+- **Long rate limits:** A Hardcover rate limit above 60 seconds ends the batch instead of blocking the run.
 
 ## [0.3.0] — 2026-10-06
 
@@ -45,7 +68,8 @@ All notable changes to this project are documented in this file. The format is b
 - **Oversight:** Weekly changelog analysis reporting repeated updates or elevated error rates.
 - Reversible SQLite change logging, dry-run mode by default, and safety checks verifying server file settings.
 
-[Unreleased]: https://github.com/vidaks/colophon/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/vidaks/colophon/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/vidaks/colophon/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/vidaks/colophon/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/vidaks/colophon/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/vidaks/colophon/releases/tag/v0.1.0
