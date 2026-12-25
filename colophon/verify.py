@@ -81,6 +81,26 @@ def _colophon_match(sig, req_hcid):
     return None, None
 
 
+def _share_author(a, b):
+    """True unless both books name authors and no name of one is contained in a name of the
+    other ("Donella Meadows" in "Donella H. Meadows")."""
+    a, b = ([set(matcher._norm(n).split()) for n in book.get("authors") or []] for book in (a, b))
+    return not a or not b or any(x <= y or y <= x for x in a for y in b)
+
+
+def _compare(file_book, req_book):
+    """(verdict, confidence, relation) of the file's Hardcover book to the requested one.
+    Hardcover holds unlinked duplicate entries, so two ids for one title are no mismatch."""
+    if _same_work(file_book, req_book):
+        return MATCH, 0.97, "same work as"
+    titles = [(book.get("title") or "").replace("&", "and") for book in (file_book, req_book)]
+    if not matcher._title_match_strict(*titles):
+        return MISMATCH, 0.9, "different work from"
+    if _share_author(file_book, req_book):
+        return MATCH, 0.8, "same title as"
+    return UNVERIFIABLE, 0.0, "same title as, but another author than,"
+
+
 def _isbn_verdict(requested, isbn, file_book):
     """The verdict on the Hardcover book that the file's ISBN names."""
     req_hcid = str(requested["hcid"]) if requested.get("hcid") else None
@@ -93,10 +113,8 @@ def _isbn_verdict(requested, isbn, file_book):
         except Exception:
             req_book = None
         if req_book:
-            same = _same_work(file_book, req_book)
-            verdict = MATCH if same else MISMATCH
-            rel = "same work as" if same else "different work from"
-            return _result(verdict, 0.97 if same else 0.9,
+            verdict, conf, rel = _compare(file_book, req_book)
+            return _result(verdict, conf,
                            f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r}; {rel} requested hc#{req_hcid}",
                            source="isbn-id", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
         # The requested work did NOT resolve (transient Hardcover failure, or an id
@@ -197,10 +215,8 @@ def verify(requested, file_path):
         except Exception:
             chosen_book = req_book = None
         if chosen_book and req_book:
-            same = _same_work(chosen_book, req_book)
-            verdict = MATCH if same else MISMATCH
-            rel = "same work as" if same else "different work from"
-            return _result(verdict, round(min(conf, 0.9), 2),
+            verdict, limit, rel = _compare(chosen_book, req_book)
+            return _result(verdict, round(min(conf, limit, 0.9), 2),
                            f"file adjudicated -> hc#{chosen} {file_title!r}; {rel} requested hc#{req_hcid}",
                            source="llm-adjudicated", file_hcid=chosen, file_title=file_title)
         # A work lookup didn't resolve — same reasoning as the deterministic path: only a
