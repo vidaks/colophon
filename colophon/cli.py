@@ -57,13 +57,15 @@ def cmd_heal(args, g, store):
             print(e)
             return 2
     slug, title = args.slug, None
-    if args.isbn is None:
-        # The write itself stores the ID, so only the title shows that the refresh landed.
+    if args.hcid is not None and (args.isbn is None or not slug):
         book = hardcover.book_by_id(args.hcid)
         if not book:
             print(f"ERROR: Hardcover has no book with ID {args.hcid}", file=sys.stderr)
             return 1
-        slug, title = slug or book["slug"], book["title"]
+        slug = slug or book["slug"]
+        if args.isbn is None:
+            # The write itself stores the ID, so only the title shows that the refresh landed.
+            title = book["title"]
     hcid = None if args.hcid is None else str(args.hcid)
     run_id = store.new_run_id()
     res = heal_book(g, store, run_id, args.book_id, args.isbn, hcid, slug, dry_run=not apply, title=title)
@@ -329,7 +331,7 @@ def main(argv=None):
     h.add_argument("book_id", type=int)
     h.add_argument("--isbn", help="correct ISBN; without it, the stored ISBNs are cleared and locked empty")
     h.add_argument("--hcid", type=int, help="Hardcover book ID (required without --isbn)")
-    h.add_argument("--slug", help="Hardcover slug (default without --isbn: the slug of the --hcid book)")
+    h.add_argument("--slug", help="Hardcover slug (default: the slug of the --hcid book)")
     h.add_argument("--apply", action="store_true", help="write changes to the server (default: dry-run)")
     lg = sub.add_parser("log", help="show recent metadata change history")
     lg.add_argument("-n", type=int, default=20)

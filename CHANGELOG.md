@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 - **Details of the previous book:** A heal that gives a book with an ISBN another Hardcover ID now clears the old subtitle, description, page count, publisher and Google ID first. The server keeps an old value when no provider has a new one. If the refresh fails, Colophon puts the old details back.
+- **Hardcover slug:** `heal` with both `--isbn` and `--hcid` now writes the slug of that Hardcover book. Without `--slug`, the slug of the previous book stayed.
 
 ## [0.4.0] — 2026-12-25
 

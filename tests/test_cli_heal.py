@@ -43,7 +43,18 @@ class HealArguments(unittest.TestCase):
         self._heal("--hcid", "2551790", "--slug", "mine")
         self.assertEqual(self.heal.call_args[0][6], "mine")
 
-    def test_an_isbn_needs_no_lookup(self):
+    def test_an_id_with_an_isbn_takes_the_slug_from_hardcover(self):
+        self.assertEqual(self._heal("--isbn", "9780385263481", "--hcid", "2551790", "--apply"), 0)
+        args, kw = self.heal.call_args
+        self.assertEqual(args[3:], (896, "9780385263481", "2551790", "salvations-child"))
+        self.assertEqual(kw, {"dry_run": False, "title": None})  # an edition can have its own title
+
+    def test_an_isbn_alone_needs_no_lookup(self):
+        self.assertEqual(self._heal("--isbn", "9780385263481"), 0)
+        self.lookup.assert_not_called()
+        self.assertEqual(self.heal.call_args[0][3:], (896, "9780385263481", None, None))
+
+    def test_an_isbn_with_a_slug_needs_no_lookup(self):
         self.assertEqual(self._heal("--isbn", "9780385263481", "--hcid", "427460", "--slug", "hyperion"), 0)
         self.lookup.assert_not_called()
         args, kw = self.heal.call_args
