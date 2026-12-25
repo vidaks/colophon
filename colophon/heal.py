@@ -24,6 +24,12 @@ class WrongWorkError(ConvergenceError):
     """The refresh landed on a different work than the one requested."""
 
 
+_DETAILS = (
+    ("subtitle", "subtitle"), ("description", "description"), ("pageCount", "page_count"),
+    ("publisher", "publisher"), ("googleId", "google_id"),
+)
+
+
 def _digits(s):
     return re.sub(r"\D", "", s or "")
 
@@ -47,12 +53,23 @@ def _start_refresh(g, book_id, current):
         g.refresh([book_id], provider="Hardcover")
 
 
-def _refresh(g, book_id, before, title=None):
+def _put_back(g, book_id, before, refresh):
+    """Restore a snapshot after a failed write and say how that went. Never raises, so the
+    caller can report the failure that made it necessary."""
+    try:
+        _restore(g, book_id, before, refresh)
+        return "previous metadata restored"
+    except Exception as e:  # noqa: BLE001
+        return f"restoring the previous metadata failed: {str(e)[:120]}"
+
+
+def _refresh(g, book_id, before, title=None, must_land=False):
     """Refresh a book and return its new snapshot.
 
-    With `title`, the refreshed title must match it. If it does not, the metadata in
-    `before` is put back and ConvergenceError is raised (WrongWorkError when the refresh
-    landed on another work, so a retry would do the same)."""
+    With `title`, the refreshed title must match it. With `must_land`, the refresh must
+    also change something. If not, the metadata in `before` is put back and
+    ConvergenceError is raised (WrongWorkError when the refresh landed on another work,
+    so a retry would do the same)."""
     current = snapshot(book_id)
     pending = signature(current)
     # Space the server refresh past Colophon's preceding Hardcover call to avoid 429 collisions.
@@ -60,32 +77,25 @@ def _refresh(g, book_id, before, title=None):
     _start_refresh(g, book_id, current)
     after = wait_for_change(book_id, pending)
     got = (after or {}).get("title")
-    if title is None or matcher._title_match_strict(got, title):
+    landed = signature(after) != pending or any(
+        (after or {}).get(col) != (current or {}).get(col) for _, col in _DETAILS)
+    right_title = title is None or matcher._title_match_strict(got, title)
+    if right_title and (landed or not must_land):
         return after
-    landed = signature(after) != pending
-    try:
-        _restore(g, book_id, before, refresh=landed)
-        outcome = "previous metadata restored"
-    except Exception as e:  # noqa: BLE001 — the mismatch is the error to report
-        outcome = f"restoring the previous metadata failed: {str(e)[:120]}"
+    outcome = _put_back(g, book_id, before, refresh=landed)
     if landed:
         raise WrongWorkError(f"refresh returned {got!r}, not {title!r}; {outcome}")
     raise ConvergenceError(f"refresh did not land, title is still {got!r}; {outcome}")
 
 
-_DETAILS = (
-    ("subtitle", "subtitle"), ("description", "description"), ("pageCount", "page_count"),
-    ("publisher", "publisher"), ("googleId", "google_id"),
-)
-
-
 def _stale_details(before, isbn, hcid):
-    """The details to clear with an identity that has no ISBN. The server keeps an old value
-    when Hardcover has none, so another book's details would stay. Locked fields are kept."""
-    if isbn is not None or hcid is None:
+    """The details to clear when a book gets another Hardcover ID, or loses its ISBN. The
+    server keeps an old value when no provider has a new one, so another book's details
+    would stay. Locked fields are kept."""
+    if hcid is None:
         return []
-    had_isbn = before.get("isbn_13") or before.get("isbn_10")
-    if str(before.get("hardcover_book_id") or "") == str(hcid) and not had_isbn:
+    loses_isbn = isbn is None and (before.get("isbn_13") or before.get("isbn_10"))
+    if str(before.get("hardcover_book_id") or "") == str(hcid) and not loses_isbn:
         return []
     return [key for key, col in _DETAILS
             if before.get(col) not in (None, "") and not _is_locked(before, col + "_locked")]
@@ -104,9 +114,11 @@ def heal_book(g, store, run_id, book_id, isbn, hcid=None, slug=None, dry_run=Tru
     if dry_run:
         store.record(run_id, book_id, "heal", True, True, None, before, None, target)
         return {"book_id": book_id, "ok": True, "dry_run": True, "before": before, "target": target}
+    clear = _stale_details(before, isbn, hcid)
     try:
-        g.put_identity(book_id, isbn, hcid, slug, clear=_stale_details(before, isbn, hcid))
-        after = _refresh(g, book_id, before, title)
+        g.put_identity(book_id, isbn, hcid, slug, clear=clear)
+        # A work without an ISBN can have nothing on Hardcover but its title.
+        after = _refresh(g, book_id, before, title, must_land=bool(clear) and isbn is not None)
         if isbn is not None:
             if not after or _digits(after.get("isbn_13")) != _digits(isbn):
                 raise ConvergenceError(
@@ -120,7 +132,10 @@ def heal_book(g, store, run_id, book_id, isbn, hcid=None, slug=None, dry_run=Tru
         store.record(run_id, book_id, "heal", False, True, None, before, after, target)
         return {"book_id": book_id, "ok": True, "before": before, "after": after}
     except Exception as e:
-        store.record(run_id, book_id, "heal", False, False, str(e), before, snapshot(book_id), target)
+        error = str(e)
+        if clear and not isinstance(e, ConvergenceError):
+            error += "; " + _put_back(g, book_id, before, refresh=False)
+        store.record(run_id, book_id, "heal", False, False, error, before, snapshot(book_id), target)
         raise
 
 
