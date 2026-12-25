@@ -144,7 +144,7 @@ class RefusedHeal(unittest.TestCase):
             "ts": "t", "apply": True, "ok": False, "aborted": False, "backfill": None,
             "resolve": {"proposals": [p], "skipped": [{"book_id": 2, "action": "refused"}]}})
         self.assertIn("not changed: refresh returned 'Z'", text)
-        self.assertNotIn("Below-threshold", text)
+        self.assertNotIn("Matches not applied", text)
 
 
 if __name__ == "__main__":

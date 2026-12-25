@@ -5,13 +5,17 @@ searches Hardcover by title and author, supplies candidates to the language mode
 along with popularity and page counts, and determines the matching work.
 The selected ID is strictly validated against the candidate set to prevent
 hallucinations.
+
+With COLOPHON_ESCALATION_MODEL set, `run_resolve` asks that stronger model about the
+books the first model could not place (see identify.py). `resolve` itself never does,
+because `verify` calls it and the acquisition gate deletes what `verify` rejects.
 """
 import json
 import os
 import re
 import time
 
-from . import anthropic, audit, epub, grimmory, hardcover, matcher
+from . import anthropic, audit, epub, grimmory, hardcover, identify, matcher
 from .heal import WrongWorkError, assert_preconditions, heal_book
 
 _NOISE_BRACKETS = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
@@ -56,6 +60,9 @@ ABORT_ERRORS = 3         # circuit-breaker
 # (the default): once placed on the skip-list a book is only re-tried when its
 # title/author changes (fingerprint miss) or on an explicit `resolve --force`.
 RETRY_DAYS = int(os.environ.get("COLOPHON_RESOLVE_RETRY_DAYS", "0") or "0")
+ESCALATION_MODEL = os.environ.get("COLOPHON_ESCALATION_MODEL") or None
+ESCALATION_APPLY = os.environ.get("COLOPHON_ESCALATION_APPLY") == "1"
+ESCALATION_DAILY = int(os.environ.get("COLOPHON_ESCALATION_DAILY") or "10")
 
 
 def _fingerprint(book):
@@ -85,7 +92,8 @@ def _record_skip(store, book, p):
     if p.get("applied"):
         store.skip_clear(book["book_id"])          # resolved — no longer unresolvable
         return
-    if p["action"] == "error" or (p.get("apply_error") and not p.get("wrong_work")):
+    if (p["action"] == "error" or p.get("escalation_error")
+            or (p.get("apply_error") and not p.get("wrong_work"))):
         return                                      # transient failure — retry next run
     fp = _fingerprint(book)
     if p["action"] == "none":
@@ -154,13 +162,12 @@ def _resolve_by_isbn(bid, title, authors, isbns, origin="OPF", source="epub-opf"
 
 def _epub_signals(book_id):
     """Read-only: the book's local EPUB → epub.inspect() dict, or None. Never raises;
-    None when there is no books root, no EPUB, or no usable signal in the file."""
+    None when there is no books root or no readable EPUB."""
     try:
         path = grimmory.epub_path(book_id)
         if not path or not os.path.exists(path):
             return None
-        sig = epub.inspect(path)
-        return sig if (sig and (sig.get("opf_isbns") or sig.get("colophon_text"))) else None
+        return epub.inspect(path)
     except Exception:
         return None
 
@@ -184,12 +191,7 @@ def resolve(book, file_signals=None):
         if sc:
             return sc
     cands = _search_candidates(title, authors)
-    catalog = [{
-        "id": str(c["hcid"]), "title": c["title"], "subtitle": c.get("subtitle"),
-        "authors": c["authors"], "users_count": c["users_count"], "pages": c["pages"],
-        "release_year": c["release_year"], "compilation": c["compilation"],
-        "series": c["series_names"],
-    } for c in cands if c.get("hcid")]
+    catalog = hardcover.catalog(cands)
     if not catalog:
         return {"book_id": bid, "title": title, "action": "none", "reason": "no search candidates"}
     valid_ids = {c["id"] for c in catalog}
@@ -226,11 +228,54 @@ def resolve(book, file_signals=None):
     }
 
 
+def _escalate(book, signals, p, store, settle):
+    """Ask the stronger model about a book the first model left open, and return its
+    proposal in place of `p`. `confirmed` says whether the proposal may be applied: the
+    title and author fit the file, or both models chose the same book independently and
+    its title is close. Two models can agree on a translation, which would rename the book."""
+    bid, title, usage, found = book["book_id"], book["title"], {}, None
+    try:
+        found = identify.identify(book, signals, _search_candidates(title, book.get("authors", "")),
+                                  ESCALATION_MODEL, usage)
+    except Exception as e:  # noqa: BLE001 — an outage; the first answer stands and the next run asks again
+        return {**p, "escalation_error": f"{ESCALATION_MODEL}: {str(e)[:150]}"}
+    finally:
+        store.escalation_put(bid, _fingerprint(book), ESCALATION_MODEL,
+                             (found or {}).get("chosen_id"), settle and found is not None, usage)
+    out = {"book_id": bid, "title": title, "action": "none", "confidence": None,
+           "escalated": ESCALATION_MODEL, "reason": f"{ESCALATION_MODEL}: {found['reason']}"}
+    if not found["chosen_id"]:
+        return out
+    detail = found["detail"]
+    agreed = (p["action"] == "propose" and p.get("chosen_id") == found["chosen_id"]
+              and matcher._title_match(detail.get("title"), title))
+    return {**out, "action": "propose", "chosen_id": found["chosen_id"],
+            "chosen_title": detail.get("title"), "authors": detail.get("authors"),
+            "isbn": detail.get("isbn"), "slug": detail.get("slug"),
+            "is_set": matcher.is_set(detail), "source": "escalation",
+            "confirmed": agreed or identify.fits_file(detail, book, signals)}
+
+
+def _certain(p, min_conf):
+    """Whether the first model's proposal needs no second opinion."""
+    return p["action"] in ("propose", "propose-below") and (p.get("confidence") or 0) >= min_conf
+
+
+def _reopen(row, min_conf):
+    """Whether the stronger model can still add something to a skip entry. After a refused
+    heal or a certain answer, the first model would only repeat itself."""
+    return row["action"] != "refused" and not _certain({**row, "confidence": row["conf"]}, min_conf)
+
+
 def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=None,
                 store=None, force=False):
-    """Resolve the given books (or every audit-flagged mis-seed). With apply=True,
-    heal the proposals at confidence >= min_conf via the real heal engine (set the
-    resolved ISBN + id + locks → refresh); the rest stay propose-only.
+    """Resolve the given books, or every audit-flagged mis-seed and every book `enrich`
+    gave up on. With apply=True, heal the proposals at confidence >= min_conf via the real
+    heal engine (set the resolved ISBN + id + locks → refresh); the rest stay propose-only.
+
+    With a stronger model configured, it answers for each book still below min_conf, up to
+    ESCALATION_DAILY questions a day. Its confirmed proposals, and those for the books
+    `enrich` gave up on, are healed only with ESCALATION_APPLY.
 
     Books already on the skip-list (resolved to no-match / below-threshold on a prior
     run, title+author unchanged) are filtered out and returned under `skipped` instead
@@ -241,15 +286,23 @@ def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=No
     explicit = bool(book_ids)
     if book_ids:
         allb = {b["book_id"]: b for b in audit.all_books()}
-        books = [allb[i] for i in book_ids if i in allb]
+        books, stuck = [allb[i] for i in book_ids if i in allb], set()
     else:
-        books = [b for b, _ in audit.run_audit(limit=limit)["categories"].get("review-misseed", [])]
+        cats = audit.run_audit(limit=limit)["categories"]
+        books = [b for b, _ in cats.get("review-misseed", [])]
+        # A newer import is left alone: `enrich` may still get it linked by the server.
+        stuck = set(store.enrich_stuck_ids()) if store else set()
+        books += [b for b, _ in cats.get("no-hcid", []) if b["book_id"] in stuck]
     skipped = []
+    questions = ESCALATION_DAILY - store.escalations_today() if (ESCALATION_MODEL and store) else 0
     if store and not explicit and not force:
-        skips = store.skip_map()
-        active = []
+        skips, active, reopened = store.skip_map(), [], 0
+        asked = store.escalated() if questions > 0 else set()
         for b in books:
             row = _cached_skip(b, skips)
+            if (row and reopened < questions and _reopen(row, min_conf)
+                    and (b["book_id"], _fingerprint(b)) not in asked):
+                row, reopened = None, reopened + 1
             (skipped if row else active).append(row or b)
         books = active
     run_id = (store.new_run_id() + "-resolve") if (apply and store) else None
@@ -262,12 +315,15 @@ def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=No
         # its OPF ISBN + colophon as extra signal — the only books that pay for file I/O.
         if not p.get("source") and (p["action"] == "none" or (p.get("confidence") or 0) < min_conf):
             sig = _epub_signals(b["book_id"])
-            if sig:
+            if sig and (sig.get("opf_isbns") or sig.get("colophon_text")):
                 p2 = resolve(b, file_signals=sig)
                 if (p2.get("confidence") or 0) > (p.get("confidence") or 0):
                     p = p2
-        if (apply and p["action"] == "propose"
-                and (p.get("confidence") or 0) >= min_conf):
+            if questions > 0 and p["action"] != "error" and not _certain(p, min_conf):
+                questions -= 1
+                p = _escalate(b, sig, p, store, settle=apply)
+        accepted = p["confirmed"] if p.get("confirmed") is not None else _certain(p, min_conf)
+        if apply and accepted and (ESCALATION_APPLY or not (p.get("escalated") or b["book_id"] in stuck)):
             try:
                 heal_book(g, store, run_id, b["book_id"], p.get("isbn"), p["chosen_id"], p["slug"],
                           dry_run=False, title=p.get("chosen_title"))
@@ -281,13 +337,27 @@ def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=No
         proposals.append(p)
         # Adjudication failures (action=error: Anthropic/Hardcover down) count toward
         # the breaker just like apply failures — an outage must not walk the whole list.
-        if p["action"] == "error" or p.get("apply_error"):
+        if p["action"] == "error" or p.get("apply_error") or p.get("escalation_error"):
             errors += 1
             if errors >= ABORT_ERRORS:
                 p["aborted"] = True
                 break
     return {"count": len(proposals), "proposals": proposals, "run_id": run_id,
             "applied": sum(1 for p in proposals if p.get("applied")), "skipped": skipped}
+
+
+def heal_command(book_id, chosen_id, isbn):
+    """The command that applies a standing proposal. Another `resolve` would ask the model
+    again and could apply a different book."""
+    return (f"colophon heal {book_id} --hcid {chosen_id}" + (f" --isbn {isbn}" if isbn else "")
+            + " --apply")
+
+
+def basis(conf, confirmed=None):
+    """How sure a proposal is. The stronger model gives no confidence number."""
+    if conf is not None:
+        return f"conf {conf}"
+    return "stronger model" + ("" if confirmed is None else ", confirmed" if confirmed else ", not confirmed")
 
 
 def render(result):
@@ -308,11 +378,17 @@ def render(result):
         via = f"  _via {p['source']}_" if p.get("source") else ""
         L.append(f"- `{p['book_id']}` {p['title']!r}  [{tag}]{via}")
         L.append(f"    → **{p['chosen_title']!r}**  (hcid {p['chosen_id']}, isbn {p.get('isbn')}, "
-                 f"conf {p.get('confidence')}{', SET' if p.get('is_set') else ''})")
+                 f"{basis(p.get('confidence'), p.get('confirmed'))}{', SET' if p.get('is_set') else ''})")
         if p.get("apply_error"):
             L.append(f"    apply error: {p['apply_error']}")
         if p.get("reason"):
             L.append(f"    _{p['reason']}_")
+        if not p.get("applied") and not p.get("wrong_work"):
+            L.append(f"    apply: `{heal_command(p['book_id'], p['chosen_id'], p.get('isbn'))}`")
+    failed = [p for p in props if p.get("escalation_error")]
+    if failed:
+        L.append("\n## Stronger model not reached — asked again next run\n")
+        L += [f"- `{p['book_id']}` {p['title']!r} — {p['escalation_error']}" for p in failed]
     if none:
         L.append("\n## No confident match — leave flagged / manual\n")
         for p in none:
@@ -329,8 +405,8 @@ def render(result):
                      "gate — apply manually if correct):\n")
             for s in sorted(below, key=lambda s: -(s.get("conf") or 0)):
                 L.append(f"- `{s['book_id']}` {s.get('title')!r} → **{s.get('chosen_title')!r}** "
-                         f"(hcid {s.get('chosen_id')}, isbn {s.get('isbn')}, conf {s.get('conf')})")
-                L.append(f"    apply: `colophon resolve --book {s['book_id']} --apply --min-conf 0`")
+                         f"(hcid {s.get('chosen_id')}, isbn {s.get('isbn')}, {basis(s.get('conf'))})")
+                L.append(f"    apply: `{heal_command(s['book_id'], s.get('chosen_id'), s.get('isbn'))}`")
         n_none = len(skipped) - len(below)
         if n_none:
             L.append(f"\n{n_none} cached no-match. `colophon resolve --force` re-checks every "

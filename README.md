@@ -22,7 +22,7 @@ Fixing these issues by editing individual text fields by hand takes time and eas
 
 - **Backfill:** Finds books that already have a Hardcover ID but lack a valid ISBN. It fetches the canonical ISBN, locks the record, and triggers a refresh.
 - **Enrich:** Triggers initial metadata lookups for newly imported books that lack a provider ID. Books that fail to match after several attempts are marked as stuck and listed in a summary report for manual review.
-- **Resolve:** Identifies books where the local title disagrees with the current provider match. Colophon searches Hardcover for candidates and can use a language model (such as Claude Haiku) to select the correct edition from the returned results. Updates only apply when the match meets a high confidence threshold.
+- **Resolve:** Identifies books where the local title disagrees with the current provider match. Colophon searches Hardcover for candidates and can use a language model (such as Claude Haiku) to select the correct edition from the returned results. Updates only apply when the match meets a high confidence threshold. Books that `enrich` marked as stuck are included. With `COLOPHON_ESCALATION_MODEL` set, a stronger model gets the books that stay below the threshold. That model reads the metadata, copyright page and opening pages of the EPUB and can run up to six Hardcover searches. A proposal counts as confirmed when its title and author agree with the library entry or the file's own metadata, or when both models chose the same book and its title is close to the library's. Without `COLOPHON_ESCALATION_APPLY=1`, the stronger model's proposals and those for stuck books are only reported, with the `heal` command that applies each one. The stronger model gets one question per book until the title or author changes, and `resolve --force` asks again.
 - **Series audit:** Compares series titles and volume numbers against Hardcover series data. It corrects missing or mismatched volume numbers, converges unlocked variant and alternate series names directly, and refreshes a locked record whose title is out of date when its series and number agree with Hardcover. A series that Hardcover does not link to the book is reported and kept.
 - **Duplicate cleanup (`dedup`):** Groups duplicate copies across formats and editions (normalizing `Last, First` vs `First Last` authors) and keeps the copy with active reading progress or the best format and largest file size. Copies in different languages or with different volume numbers are kept, and so is any copy with reading data or on a shelf. A secondary file is redundant only when its name has the same title and numbers as the primary file. Pruning needs `--apply` and `COLOPHON_ALLOW_DELETE=1`.
 - **Upcoming sequels (`upcoming`):** Scans owned series against Hardcover on a 24-hour TTL, tracks upcoming missing entries in SQLite, and sends one notification via `COLOPHON_NOTIFY_CMD` when a tracked sequel reaches its release date.
@@ -71,6 +71,9 @@ Copy `.env.example` to `.env` and configure the settings for your environment:
 | `COLOPHON_HARDCOVER_KEY` | Hardcover API key (or use `COLOPHON_HARDCOVER_QUERY_CMD`) |
 | `ANTHROPIC_API_KEY` | Anthropic API key for candidate resolution (optional if using `claude` CLI) |
 | `COLOPHON_MODEL` | Model used for candidate adjudication (default: `claude-haiku-5-5`) |
+| `COLOPHON_ESCALATION_MODEL` | Stronger model for books that `COLOPHON_MODEL` cannot place, for example `claude-opus-5-6`. Needs `ANTHROPIC_API_KEY` (unset by default, which turns this off) |
+| `COLOPHON_ESCALATION_APPLY` | Set to `1` to let `resolve --apply` and `maintain --apply` write the stronger model's confirmed proposals and the certain ones for stuck books (disabled by default) |
+| `COLOPHON_ESCALATION_DAILY` | Maximum number of books per day that the stronger model is asked about (default: `10`) |
 | `COLOPHON_DB`, `COLOPHON_REPORTS` | Storage paths for the SQLite changelog and generated reports |
 | `COLOPHON_RESOLVE_RETRY_DAYS` | Number of days before retrying previously unmatched books (default: `0`, never) |
 | `COLOPHON_BOOKS_ROOT` | Host path to the ebook library. When set, `resolve` can inspect local EPUB files for metadata if online matching confidence is low |
@@ -132,13 +135,13 @@ Colophon is designed for unattended operation with strict safeguards:
 - **Original files remain untouched:** Before writing any changes, Colophon verifies that server settings for saving metadata to original files and moving files into library folder patterns are turned off. If either setting is enabled, Colophon aborts immediately. All updates affect only the server database and cache.
 - **Dry-run by default:** Operations simulate changes and display proposals unless you pass the `--apply` flag.
 - **Audit log and rollback:** Every metadata update is recorded in a local SQLite changelog. You can inspect previous actions with `log` and revert changes with `revert`.
-- **Restricted matching:** When using a language model to resolve ambiguous books, the model can only choose among candidates retrieved from Hardcover. It cannot invent new identifiers. If match confidence is below the configured threshold, Colophon makes no changes.
+- **Restricted matching:** When using a language model to resolve ambiguous books, the model can only choose among candidates retrieved from Hardcover. It cannot invent new identifiers. If match confidence is below the configured threshold, Colophon makes no changes. The stronger model can only choose a book that one of its searches returned, and `verify` never uses it.
 - **Rate limiting and error limits:** Execution halts automatically if repeated errors occur during a run.
 
 Keep two considerations in mind:
 
 1. **Reverting changes:** The `revert` command restores metadata updates applied during `heal`, `backfill`, `resolve`, and `series-audit` runs. The `enrich` command only triggers an initial server metadata lookup for unidentified books and does not record prior state, so it cannot be undone with `revert`. Books and files that `dedup` deletes cannot be restored either.
-2. **Third-party data:** Commands like `resolve` and `series-audit` send book titles and author names to Hardcover and Anthropic. Do not run these commands on libraries containing sensitive titles you do not wish to send to external APIs.
+2. **Third-party data:** Commands like `resolve` and `series-audit` send book titles and author names to Hardcover and Anthropic. For a book with an uncertain match, `resolve` also sends the EPUB's copyright page to Anthropic, and with `COLOPHON_ESCALATION_MODEL` set the opening pages as well (up to 6,000 characters). Do not run these commands on libraries containing sensitive titles you do not wish to send to external APIs.
 
 ## Architecture and Portability
 

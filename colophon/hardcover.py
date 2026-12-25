@@ -171,6 +171,16 @@ def search(query_text, per_page=8):
     return out
 
 
+def catalog(hits):
+    """The fields of `search` hits that a language model needs to tell books apart."""
+    return [{
+        "id": str(c["hcid"]), "title": c["title"], "subtitle": c.get("subtitle"),
+        "authors": c["authors"], "users_count": c["users_count"], "pages": c["pages"],
+        "release_year": c["release_year"], "compilation": c["compilation"],
+        "series": c["series_names"],
+    } for c in hits if c.get("hcid")]
+
+
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _UNTITLED = re.compile(r"(?i)\buntitled\b")
 
