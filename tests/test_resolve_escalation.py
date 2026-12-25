@@ -147,5 +147,27 @@ class RefusedHeal(unittest.TestCase):
         self.assertNotIn("Matches not applied", text)
 
 
+class FileIsbn(unittest.TestCase):
+    """An ebook of a collection can carry the ISBN of its first book."""
+
+    def _run(self, title, opf_title, isbn_title):
+        book = {"book_id": 1, "title": title, "authors": "Hugh Howey"}
+        found = {"hcid": "2", "title": isbn_title, "authors": ["Hugh Howey"], "isbn": None, "slug": "s"}
+        with mock.patch.object(resolver.hardcover, "book_by_isbn", return_value=found), \
+             mock.patch.object(resolver, "_search_candidates", return_value=[]):
+            return resolver.resolve(book, file_signals={"opf_isbns": ["9781448150205"], "opf_title": opf_title})
+
+    def test_the_isbn_of_a_book_with_another_title_is_not_used(self):
+        for title, opf_title in (("The Wool Trilogy", "The Wool Trilogy"), ("The Wool Trilogy", None),
+                                 ("Wool", "The Wool Trilogy")):  # the server can take the title from the ISBN
+            self.assertEqual(self._run(title, opf_title, "Wool")["action"], "none")
+
+    def test_the_isbn_of_a_book_with_the_file_title_is_used(self):
+        for title, opf_title, isbn_title in (("Woool", "Wool", "Wool"), ("Wool", None, "Wool"),
+                                             ("B00ABC", "Silo - Wool (Book 1)", "Wool")):
+            p = self._run(title, opf_title, isbn_title)
+            self.assertEqual((p["action"], p["chosen_id"], p["isbn"]), ("propose", "2", "9781448150205"))
+
+
 if __name__ == "__main__":
     unittest.main()

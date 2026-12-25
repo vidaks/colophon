@@ -103,18 +103,6 @@ def identify(book, signals, candidates, model, usage):
     return {"chosen_id": chosen, "detail": detail, "reason": reason}
 
 
-def _plain(title):
-    return re.sub(r"^(the|a|an) ", "", matcher._norm(title))
-
-
-def _title_fits(chosen, title):
-    """The titles are equal, or one part of a decorated title ("Series - Title (Book 2)") is."""
-    if matcher._title_match_strict(chosen, title):
-        return True
-    parts = {_plain(p) for p in re.split(r"[:()\[\]]|\s[-–—]\s", title or "")}
-    return bool(_plain(chosen)) and _plain(chosen) in parts
-
-
 def fits_file(detail, book, signals):
     """Whether title and author of a Hardcover book agree with the library entry or the
     file's own metadata. A collection never does: a series name in a title would match it."""
@@ -122,7 +110,7 @@ def fits_file(detail, book, signals):
         return False
     signals = signals or {}
     titles = (book.get("title"), signals.get("opf_title"))
-    if not any(_title_fits(detail.get("title"), t) for t in titles if t):
+    if not any(matcher._title_fits(detail.get("title"), t) for t in titles if t):
         return False
     known = set(matcher._norm(f"{book.get('authors') or ''} {signals.get('opf_author') or ''}").split())
     names = [set(matcher._norm(a).split()) for a in detail.get("authors") or []]

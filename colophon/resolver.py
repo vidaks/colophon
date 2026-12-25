@@ -133,11 +133,11 @@ SCHEMA = {
 }
 
 
-def _resolve_by_isbn(bid, title, authors, isbns, origin="OPF", source="epub-opf", file_title=None):
-    """Deterministic: a file ISBN that resolves to a same-author Hardcover book needs
-    no LLM. Heals to the exact edition (the ISBN-13 from the file) when valid, else the
-    book's canonical ISBN. With file_title, the book must carry that title too.
-    Returns a propose dict or None."""
+def _resolve_by_isbn(bid, title, authors, isbns, file_title, origin="OPF", source="epub-opf",
+                     same_title=matcher._title_fits):
+    """Deterministic: a file ISBN that resolves to a Hardcover book with the same author
+    and the file's title needs no LLM. Heals to the exact edition (the ISBN-13 from the
+    file) when valid, else the book's canonical ISBN. Returns a propose dict or None."""
     for isbn in isbns:
         try:
             cand = hardcover.book_by_isbn(isbn)
@@ -147,7 +147,7 @@ def _resolve_by_isbn(bid, title, authors, isbns, origin="OPF", source="epub-opf"
             continue
         if authors and not matcher._title_match(authors, ", ".join(cand.get("authors") or [])):
             continue
-        if file_title is not None and not matcher._title_match_strict(cand.get("title"), file_title):
+        if not same_title(cand.get("title"), file_title):
             continue
         isbn13 = isbn if (len(isbn) == 13 and isbn.isdigit()) else cand.get("isbn")
         if not isbn13:
@@ -175,19 +175,24 @@ def _epub_signals(book_id):
 def resolve(book, file_signals=None):
     """book: {book_id, title, authors, hcid, ...}. Returns a proposal dict.
 
-    With file_signals (from epub.inspect): a real OPF ISBN that resolves to a
-    same-author Hardcover book short-circuits the LLM (source=epub-opf). An ISBN printed
-    on the colophon page does the same only when its book has the file's own OPF title;
-    otherwise the colophon text is folded into the adjudication prompt as extra evidence."""
+    With file_signals (from epub.inspect): a real OPF ISBN that resolves to a Hardcover
+    book with the same author and the file's title short-circuits the LLM
+    (source=epub-opf). An ISBN printed on the colophon page does the same only when its
+    book has exactly the file's own OPF title; otherwise the colophon text is folded into
+    the adjudication prompt as extra evidence."""
     bid, title, authors = book["book_id"], book["title"], book.get("authors", "")
     if file_signals:
-        sc = _resolve_by_isbn(bid, title, authors, file_signals.get("opf_isbns") or [])
+        opf_title = file_signals.get("opf_title")
+        # A collection can carry the ISBN of its first book. The server can have taken the
+        # library title from that ISBN, so the file's own title goes first.
+        sc = _resolve_by_isbn(bid, title, authors, file_signals.get("opf_isbns") or [],
+                              opf_title or title)
         # Back matter that lists the author's other books prints their ISBNs, so a
         # colophon ISBN alone does not say which book this file is.
-        opf_title = file_signals.get("opf_title")
         if not sc and opf_title:
-            sc = _resolve_by_isbn(bid, title, authors, file_signals.get("colophon_isbns") or [],
-                                  origin="colophon", source="epub-colophon-isbn", file_title=opf_title)
+            sc = _resolve_by_isbn(bid, title, authors, file_signals.get("colophon_isbns") or [], opf_title,
+                                  origin="colophon", source="epub-colophon-isbn",
+                                  same_title=matcher._title_match_strict)
         if sc:
             return sc
     cands = _search_candidates(title, authors)
