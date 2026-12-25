@@ -22,10 +22,10 @@ jobs:
       # as an input. Everything downstream reads $REF so both paths are identical.
       REF: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Verify the tag matches the package version
         run: |
@@ -73,10 +73,10 @@ jobs:
   #   permissions:
   #     id-token: write
   #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: actions/setup-python@v5
+  #     - uses: actions/checkout@v7
+  #     - uses: actions/setup-python@v7
   #       with:
-  #         python-version: "3.12"
+  #         python-version: "3.15"
   #     - run: |
   #         python -m pip install --upgrade build
   #         python -m build

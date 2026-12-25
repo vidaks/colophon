@@ -1,7 +1,7 @@
 # Colophon
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![CI](https://github.com/vidaks/colophon/actions/workflows/ci.yml/badge.svg)](https://github.com/vidaks/colophon/actions/workflows/ci.yml)
 
 Colophon is an automated metadata tool for ebook servers in the [Booklore](https://github.com/booklore-app/booklore) family, including the grimmory/Edda fork. It finds books with incorrect or missing metadata, resolves their canonical identity on [Hardcover](https://hardcover.app), and locks the verified fields so the server can refresh title, author, series, and cover art.
@@ -41,7 +41,7 @@ The server then repopulates all remaining metadata from the locked edition. When
 
 - A running Booklore-family server (such as the grimmory/Edda fork) with an accessible REST API and admin credentials.
 - A [Hardcover](https://hardcover.app) API key.
-- Python 3.9 or newer. Uses the standard library only, with no third-party runtime dependencies.
+- Python 3.11 or newer. Uses the standard library only, with no third-party runtime dependencies.
 - *(Optional, for `resolve`)* An [Anthropic](https://www.anthropic.com) API key, or the `claude` command-line tool, for automated candidate matching.
 
 ## Installation

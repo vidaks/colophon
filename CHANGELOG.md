@@ -17,6 +17,7 @@ All notable changes to this project are documented in this file. The format is b
 - **Model choice:** `COLOPHON_MODEL` selects the model that `resolve` and `verify` use.
 
 ### Changed
+- **Python 3.11 or newer:** Python 3.9 and 3.10 no longer get security fixes, so Colophon does not support them. CI tests Python 3.11 to 3.15.
 - **Adjudication model:** `resolve` and `verify` now use Claude Haiku 5.5 instead of Claude Haiku 4.5. It reports lower confidence for the same choice, so fewer matches pass the auto-apply threshold and more verifications return unverifiable. In a replay of 39 production prompts, no result passed a threshold that Haiku 4.5 had not passed.
 - **Translated editions:** The ISBN of an edition in a language outside `COLOPHON_ALLOWED_LANGUAGES` is no longer used. The default is English, so set this variable for a library in another language. Otherwise a heal clears the ISBN of a book that has only translated editions on Hardcover.
 - **Stuck books:** `resolve` also looks up the books that `enrich` marked as stuck. Its matches for them are only reported unless `COLOPHON_ESCALATION_APPLY=1`.
