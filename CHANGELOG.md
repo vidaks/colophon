@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-25
+
 ### Fixed
 - **Details of the previous book:** A heal that gives a book with an ISBN another Hardcover ID now clears the old subtitle, description, page count, publisher and Google ID first. The server keeps an old value when no provider has a new one. If the refresh fails, Colophon puts the old details back.
 - **Hardcover slug:** `heal` with both `--isbn` and `--hcid` now writes the slug of that Hardcover book. Without `--slug`, the slug of the previous book stayed.
@@ -73,7 +75,8 @@ All notable changes to this project are documented in this file. The format is b
 - **Oversight:** Weekly changelog analysis reporting repeated updates or elevated error rates.
 - Reversible SQLite change logging, dry-run mode by default, and safety checks verifying server file settings.
 
-[Unreleased]: https://github.com/vidaks/colophon/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/vidaks/colophon/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/vidaks/colophon/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/vidaks/colophon/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/vidaks/colophon/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/vidaks/colophon/compare/v0.1.0...v0.2.0
