@@ -61,7 +61,7 @@ def allowed_languages(env_value=None):
 
 
 def edition_languages(env_value=None):
-    """Preferred edition languages for Hardcover ISBN selection (defaults to English)."""
+    """Languages a Hardcover edition may have for its ISBN to be used (defaults to English)."""
     return allowed_languages(env_value) or {"en"}
 
 

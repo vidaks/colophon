@@ -99,7 +99,7 @@ def propose(snap):
         return out
     canon = cand["isbn"]
     if not canon:
-        out.update(action="skip", reason="no canonical ISBN in Hardcover")
+        out.update(action="skip", reason="no ISBN in Hardcover for an allowed language")
         return out
     if len(_digits(cur)) == 13:
         out.update(action=("ok" if _digits(cur) == canon else "ok-altedition"),

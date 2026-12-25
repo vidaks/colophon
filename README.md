@@ -35,7 +35,7 @@ Booklore-based servers match book editions by ISBN and retrieve details from an 
 1. Send a `PUT /books/{id}/metadata` request to set the ISBN-13 and Hardcover IDs, and lock those fields.
 2. Trigger a `REFRESH_METADATA` job with the `REPLACE_ALL` mode and cover refresh enabled.
 
-The server then repopulates all remaining metadata from the locked edition. When Hardcover has no ISBN for a work, Colophon clears the stored ISBNs and locks them empty, because the server looks up a stored ISBN before the Hardcover ID. The refresh then uses only Hardcover, because other providers would search by title and can return a different book. Colophon also clears the old subtitle, description, page count, publisher and Google ID, because the server keeps an old value that Hardcover cannot replace. Locked fields are kept, and so are the details of a book that already had this Hardcover ID and no ISBN. If `resolve` or a `series-audit` refresh brings back a different title than expected, Colophon puts the recorded title, description, series and identifiers back and logs the update as failed.
+The server then repopulates all remaining metadata from the locked edition. When Hardcover has no ISBN for a work, or only ISBNs of editions in a language that is not allowed, Colophon clears the stored ISBNs and locks them empty, because the server looks up a stored ISBN before the Hardcover ID. The refresh then uses only Hardcover, because other providers would search by title and can return a different book. Colophon also clears the old subtitle, description, page count, publisher and Google ID, because the server keeps an old value that Hardcover cannot replace. Locked fields are kept, and so are the details of a book that already had this Hardcover ID and no ISBN. If `resolve` or a `series-audit` refresh brings back a different title than expected, Colophon puts the recorded title, description, series and identifiers back and logs the update as failed.
 
 ## Requirements
 
@@ -79,7 +79,7 @@ Copy `.env.example` to `.env` and configure the settings for your environment:
 | `COLOPHON_BOOKS_ROOT` | Host path to the ebook library. When set, `resolve` can inspect local EPUB files for metadata if online matching confidence is low |
 | `COLOPHON_BOOKSTORE_URL` | Public web address of the book server. Used to generate links to books in summary reports |
 | `COLOPHON_ENRICH_STUCK_AFTER` | Number of failed match attempts before marking an import as stuck (default: `6`) |
-| `COLOPHON_ALLOWED_LANGUAGES` | Comma-separated ISO language codes allowed by `verify` prose detection and preferred for Hardcover editions |
+| `COLOPHON_ALLOWED_LANGUAGES` | Comma-separated ISO language codes allowed by `verify` prose detection and for Hardcover editions (default for editions: `en`). A translated edition in another language is not used, so set this for a library in another language |
 | `COLOPHON_ALLOW_DELETE` | Set to `1` to enable `dedup --apply` and `grimmory.delete_books()` (disabled by default) |
 | `COLOPHON_MAINTAIN_DEDUP` | Set to `1` together with `COLOPHON_ALLOW_DELETE` to let `maintain --apply` prune duplicates (disabled by default) |
 | `SMTP_*`, `OVERSIGHT_TO` | SMTP server settings and recipient address for status emails |

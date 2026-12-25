@@ -77,21 +77,19 @@ def query(graphql):
 
 
 def _select_isbn(book):
+    """ISBN of an edition in an allowed language, else of one without a stated language,
+    else None: a translation's ISBN would bring in its title and description."""
     preferred = languages.edition_languages()
-    default_ed = book.get("default_physical_edition") or {}
-    default_isbn = default_ed.get("isbn_13")
-    default_lang = ((default_ed.get("language") or {}).get("code2") or "").strip()
-    if default_isbn and (not default_lang or languages.normalize_code(default_lang) in preferred):
-        return default_isbn
-    eds = book.get("editions") or []
-    for ed in eds:
-        isbn = ed.get("isbn_13")
-        lang = ((ed.get("language") or {}).get("code2") or "").strip()
-        if isbn and lang and languages.normalize_code(lang) in preferred:
-            return isbn
-    if default_isbn:
-        return default_isbn
-    return eds[0]["isbn_13"] if eds else None
+
+    def lang(ed):
+        return languages.normalize_code((ed.get("language") or {}).get("code2"))
+
+    default = book.get("default_physical_edition") or {}
+    if default.get("isbn_13") and (not lang(default) or lang(default) in preferred):
+        return default["isbn_13"]
+    eds = [ed for ed in book.get("editions") or [] if ed.get("isbn_13")]
+    return next((ed["isbn_13"] for ed in eds if lang(ed) in preferred),
+                next((ed["isbn_13"] for ed in eds if not lang(ed)), None))
 
 
 def book_by_id(hcid):
