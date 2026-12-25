@@ -2,6 +2,7 @@
 
     python3 -m colophon.cli precheck
     python3 -m colophon.cli heal 592 --isbn 9780385263481 --hcid 427460 --slug hyperion [--apply]
+    python3 -m colophon.cli heal 896 --hcid 2551790 [--apply]
     python3 -m colophon.cli log [-n 20]
     python3 -m colophon.cli revert <run_id> [--apply]
 """
@@ -12,6 +13,7 @@ import sys
 import os
 import time
 
+from . import hardcover
 from .audit import render_report, run_audit
 from .backfill import run as backfill_run
 from .grimmory import Grimmory, GrimmoryError
@@ -54,11 +56,23 @@ def cmd_heal(args, g, store):
         except PreconditionError as e:
             print(e)
             return 2
+    slug, title = args.slug, None
+    if args.isbn is None:
+        # The write itself stores the ID, so only the title shows that the refresh landed.
+        book = hardcover.book_by_id(args.hcid)
+        if not book:
+            print(f"ERROR: Hardcover has no book with ID {args.hcid}", file=sys.stderr)
+            return 1
+        slug, title = slug or book["slug"], book["title"]
+    hcid = None if args.hcid is None else str(args.hcid)
     run_id = store.new_run_id()
-    res = heal_book(g, store, run_id, args.book_id, args.isbn, args.hcid, args.slug, dry_run=not apply)
+    res = heal_book(g, store, run_id, args.book_id, args.isbn, hcid, slug, dry_run=not apply, title=title)
     mode = "APPLIED" if apply else "DRY-RUN (no write)"
     print(f"[{mode}] run {run_id}  book {args.book_id}")
-    print("  target :", json.dumps(res.get("target") or {"isbn13": args.isbn, "hardcoverBookId": args.hcid, "hardcoverId": args.slug}))
+    print("  target :", json.dumps(res.get("target") or {"isbn13": args.isbn, "hardcoverBookId": hcid, "hardcoverId": slug}))
+    if args.isbn is None and res.get("ok"):
+        print("  isbn   : cleared and locked empty"
+              + (f"; Hardcover lists {book['isbn']}" if book["isbn"] else ""))
     print("  before :", _fmt(res.get("before")))
     if apply:
         print("  after  :", _fmt(res.get("after")))
@@ -313,9 +327,9 @@ def main(argv=None):
     sub.add_parser("precheck", help="verify server settings before making changes")
     h = sub.add_parser("heal", help="update metadata for a single book (dry-run unless --apply)")
     h.add_argument("book_id", type=int)
-    h.add_argument("--isbn", required=True)
-    h.add_argument("--hcid")
-    h.add_argument("--slug")
+    h.add_argument("--isbn", help="correct ISBN; without it, the stored ISBNs are cleared and locked empty")
+    h.add_argument("--hcid", type=int, help="Hardcover book ID (required without --isbn)")
+    h.add_argument("--slug", help="Hardcover slug (default without --isbn: the slug of the --hcid book)")
     h.add_argument("--apply", action="store_true", help="write changes to the server (default: dry-run)")
     lg = sub.add_parser("log", help="show recent metadata change history")
     lg.add_argument("-n", type=int, default=20)
@@ -417,6 +431,8 @@ def main(argv=None):
     ve.add_argument("--title", help="requested title (used when --hcid is not available)")
     ve.add_argument("--author", help="requested author, used with --title")
     args = p.parse_args(argv)
+    if args.cmd == "heal" and args.isbn is None and args.hcid is None:
+        h.error("give --isbn, --hcid or both")
 
     # One registry: (handler, what it needs). Build only what the command needs —
     # `verify` runs in the acquisition gate's context and `audit` reads the server DB
@@ -435,7 +451,7 @@ def main(argv=None):
     store = Store() if "s" in needs else None
     try:
         return fn(args, g, store)
-    except (GrimmoryError, PreconditionError) as e:
+    except (GrimmoryError, PreconditionError, hardcover.HardcoverError) as e:
         print("ERROR:", e, file=sys.stderr)
         return 1
 

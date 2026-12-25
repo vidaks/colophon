@@ -57,6 +57,18 @@ def _title_match_strict(a, b):
     return sa == nb or na == sb
 
 
+def _plain(title):
+    return re.sub(r"^(the|a|an) ", "", _norm(title))
+
+
+def _title_fits(chosen, title):
+    """The titles are equal, or one part of a decorated title ("Series - Title (Book 2)") is."""
+    if _title_match_strict(chosen, title):
+        return True
+    parts = {_plain(p) for p in re.split(r"[:()\[\]]|\s[-–—]\s", title or "")}
+    return bool(_plain(chosen)) and _plain(chosen) in parts
+
+
 def _digits(s):
     return re.sub(r"\D", "", s or "")
 
@@ -99,7 +111,7 @@ def propose(snap):
         return out
     canon = cand["isbn"]
     if not canon:
-        out.update(action="skip", reason="no canonical ISBN in Hardcover")
+        out.update(action="skip", reason="no ISBN in Hardcover for an allowed language")
         return out
     if len(_digits(cur)) == 13:
         out.update(action=("ok" if _digits(cur) == canon else "ok-altedition"),

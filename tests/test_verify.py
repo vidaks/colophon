@@ -52,6 +52,30 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["verdict"], verify.MISMATCH)
         self.assertEqual(r["file_hcid"], "555")
 
+    def test_isbn_of_a_book_with_another_title_proves_no_mismatch(self):
+        # An ebook of a trilogy can carry the ISBN of its first book.
+        trilogy, first = _book("1", "The Silo Trilogy"), _book("2", "Wool")
+        sig = {"opf_isbns": ["978"], "opf_title": "The Silo Trilogy", "opf_author": "Hugh Howey"}
+        for found, verdict in (({"action": "propose", "chosen_id": "1", "chosen_title": "The Silo Trilogy",
+                                 "confidence": 0.95}, verify.MATCH),
+                               ({"action": "none", "reason": "no match"}, verify.UNVERIFIABLE)):
+            for requested in ({"hcid": "1"}, {"title": "The Silo Trilogy"}):
+                with mock.patch.object(resolver, "resolve", return_value=found):
+                    r = _run(requested, sig, isbn_map={"978": first}, by_id={"1": trilogy, "2": first})
+                self.assertEqual(r["verdict"], verdict)
+
+    def test_isbn_of_the_file_title_still_proves_a_mismatch(self):
+        sig = {"opf_isbns": ["978"], "opf_title": "Silo - Wool (Book 1)"}
+        with mock.patch.object(resolver, "resolve") as resolve:
+            r = _run({"hcid": "1"}, sig, isbn_map={"978": _book("2", "Wool")}, by_id={"1": _book("1", "Shift")})
+        self.assertEqual(r["verdict"], verify.MISMATCH)
+        resolve.assert_not_called()
+
+    def test_isbn_of_the_requested_work_matches_whatever_the_file_title(self):
+        sig = {"opf_isbns": ["978"], "opf_title": "Check &amp; Mate"}
+        r = _run({"hcid": "1"}, sig, isbn_map={"978": _book("1", "Check & Mate")}, by_id={"1": _book("1", "Check & Mate")})
+        self.assertEqual((r["verdict"], r["source"]), (verify.MATCH, "isbn-id"))
+
     def test_unverifiable_no_file_signal(self):
         r = _run({"hcid": "1"}, None)  # epub.inspect returns None (non-EPUB / unreadable)
         self.assertEqual(r["verdict"], verify.UNVERIFIABLE)
@@ -109,7 +133,9 @@ class Verify(unittest.TestCase):
         prop = {"action": "propose", "chosen_id": "888238",
                 "chosen_title": "Summary of Hooked", "confidence": 0.92}
         r = _run_llm({"hcid": "111"}, sig, prop,
-                     by_id={"888238": _book("888238"), "111": _book("111")})
+                     by_id={"888238": {**_book("888238", "Summary of Hooked"), "authors": ["Nir Eyal"]},
+                            "111": {**_book("111", "Hooked: How to Build Habit-Forming Products"),
+                                    "authors": ["Nir Eyal"]}})
         self.assertEqual(r["verdict"], verify.MISMATCH)
 
     def test_llm_lowconf_is_unverifiable(self):
@@ -225,6 +251,35 @@ class Verify(unittest.TestCase):
              mock.patch.object(verify.hardcover, "book_by_isbn", side_effect=RuntimeError("429")):
             r = verify.verify({"hcid": "1"}, "x.epub")
         self.assertEqual(r["verdict"], verify.UNVERIFIABLE)
+
+
+class DuplicateEntries(unittest.TestCase):
+    """Hardcover can hold two unlinked entries for one book."""
+
+    def _verdicts(self, requested, found):
+        """The verdict when the ISBN names the book, and when the model does."""
+        by_id = {"1": {**_book("1", requested[0]), "authors": requested[1]},
+                 "2": {**_book("2", found[0]), "authors": found[1]}}
+        proposal = {"action": "propose", "chosen_id": "2", "chosen_title": found[0], "confidence": 0.95}
+        return {_run({"hcid": "1"}, {"opf_isbns": ["978"]}, isbn_map={"978": by_id["2"]}, by_id=by_id)["verdict"],
+                _run_llm({"hcid": "1"}, {"opf_isbns": [], "opf_title": found[0]}, proposal, by_id=by_id)["verdict"]}
+
+    def test_same_title_and_author_is_a_match(self):
+        for requested, found in (
+                (("Stanton Bliss", ["T.L. Swan"]), ("STANTON BLISS", ["T.L. Swan"])),
+                (("Black Ties and White Lies", ["Kat Singleton"]), ("Black Ties & White Lies", ["Kat Singleton"])),
+                (("Thinking in Systems", ["Tia Rider", "Donella Meadows"]),
+                 ("Thinking in Systems: A Primer", ["Donella H. Meadows", "Diana Wright"])),
+                (("Made", ["A B"]), ("Made", []))):
+            self.assertEqual(self._verdicts(requested, found), {verify.MATCH})
+
+    def test_same_title_by_another_author_is_held(self):
+        self.assertEqual(self._verdicts(("Beautiful", ["Christina Lauren"]), ("Beautiful", ["Amy Reed"])),
+                         {verify.UNVERIFIABLE})
+
+    def test_another_title_by_the_same_author_is_a_mismatch(self):
+        self.assertEqual(self._verdicts(("Beautiful Bastard", ["Christina Lauren"]), ("Beautiful", ["Christina Lauren"])),
+                         {verify.MISMATCH})
 
 
 if __name__ == "__main__":

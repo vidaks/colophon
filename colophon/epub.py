@@ -18,6 +18,7 @@ _TEXT_ISBN = re.compile(r'(?i)\bisbn(?:\s*-?\s*(?:13|10))?[:\s#]*([0-9][0-9\s-]{
 _MAX_COLOPHON = 4000          # ~300 tokens — the marginal cost measured for the resolve call
 _FRONT_BACK = 6              # how many leading/trailing spine items count as matter
 _MAX_PROSE_CHARS = 14000
+_MAX_OPENING = 6000
 
 
 def _strip(html):
@@ -75,7 +76,8 @@ def _dc(opf, tag):
 
 
 def inspect(path):
-    """Return {opf_isbns, colophon_text, opf_title, opf_author, publisher, year} or None.
+    """Return {opf_isbns, colophon_text, opening_text, opf_title, opf_author, publisher,
+    year, ...} or None.
 
     `colophon_text` is "" when no page looks like a colophon (e.g. indie EPUBs with
     only a cover) — the caller should treat empty as "no usable colophon signal"."""
@@ -133,6 +135,7 @@ def inspect(path):
         "opf_isbns": _isbns(opf),
         "colophon_isbns": colophon_isbns,
         "colophon_text": colophon_text,
+        "opening_text": "\n\n".join(t for t in pages[:_FRONT_BACK] if t)[:_MAX_OPENING],
         "opf_title": _dc(opf, "title"),
         "opf_author": _dc(opf, "creator"),
         "opf_language": _dc(opf, "language"),

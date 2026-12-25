@@ -81,6 +81,22 @@ class Store:
                     attempts INTEGER NOT NULL DEFAULT 1
                 )"""
             )
+            # One row per question to the stronger model (identify.py). The rows count toward
+            # the daily limit, and a `settled` one stops the next run asking about the same
+            # book again.
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS escalations(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    book_id INTEGER NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    chosen_id TEXT,
+                    settled INTEGER NOT NULL,
+                    input_tokens INTEGER NOT NULL,
+                    output_tokens INTEGER NOT NULL
+                )"""
+            )
             # Un-seeded books (no Hardcover id — the bare watch-imports) that the
             # enrich sweep keeps failing to match. `fail_count` is the number of
             # sweeps the book has been seen still un-seeded; at the stuck threshold
@@ -221,6 +237,28 @@ class Store:
             if book_id is None:
                 return c.execute("DELETE FROM resolve_skip").rowcount
             return c.execute("DELETE FROM resolve_skip WHERE book_id=?", (int(book_id),)).rowcount
+
+    # --- questions to the stronger model (daily limit, ask once) ---
+
+    def escalation_put(self, book_id, fingerprint, model, chosen_id, settled, usage):
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO escalations(ts,book_id,fingerprint,model,chosen_id,settled,"
+                "input_tokens,output_tokens) VALUES(?,?,?,?,?,?,?,?)",
+                (time.strftime("%Y-%m-%dT%H:%M:%S"), int(book_id), fingerprint, model, chosen_id,
+                 int(bool(settled)), usage.get("input_tokens", 0), usage.get("output_tokens", 0)),
+            )
+
+    def escalations_today(self):
+        with self._conn() as c:
+            return c.execute("SELECT COUNT(*) FROM escalations WHERE ts>=?",
+                             (time.strftime("%Y-%m-%d"),)).fetchone()[0]
+
+    def escalated(self):
+        """{(book_id, fingerprint)} of the books the stronger model has given its verdict on."""
+        with self._conn() as c:
+            return {(r["book_id"], r["fingerprint"]) for r in c.execute(
+                "SELECT DISTINCT book_id, fingerprint FROM escalations WHERE settled=1")}
 
     # --- enrich memory (don't keep re-poking the unseedable; surface them once) ---
 

@@ -11,7 +11,7 @@ import time
 
 from . import backfill, dedup, grimmory, series_audit, upcoming
 from .heal import assert_preconditions
-from .resolver import run_resolve
+from .resolver import basis, heal_command, run_resolve
 
 
 def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
@@ -184,15 +184,18 @@ def render_summary(res):
         for p in refused:
             L.append(f"  - book {p['book_id']} {p['title']!r} not changed: {p['apply_error']}")
         # New + standing below-threshold matches are the actionable items (human nudge).
-        standing = [(p["book_id"], p.get("title"), p.get("chosen_title"), p.get("confidence"))
-                    for p in proposed]
-        standing += [(s["book_id"], s.get("title"), s.get("chosen_title"), s.get("conf"))
+        standing = [(p["book_id"], p.get("title"), p.get("chosen_title"), p.get("chosen_id"),
+                     p.get("isbn"), basis(p.get("confidence"), p.get("confirmed"))) for p in proposed]
+        standing += [(s["book_id"], s.get("title"), s.get("chosen_title"), s.get("chosen_id"),
+                      s.get("isbn"), basis(s.get("conf")))
                      for s in skipped if s.get("action") == "propose-below"]
         if standing:
-            L.append("  Below-threshold matches (apply manually if right — "
-                     "`colophon resolve --book <id> --apply --min-conf 0`):")
-            for bid, title, chosen, conf in standing:
-                L.append(f"    ? book {bid} {title!r} → {chosen!r} (conf {conf})")
+            L.append("  Matches not applied (check, then run the command):")
+            for bid, title, chosen, chosen_id, isbn, how in standing:
+                L.append(f"    ? book {bid} {title!r} → {chosen!r} ({how})")
+                L.append(f"      {heal_command(bid, chosen_id, isbn)}")
+        for p in (p for p in props if p.get("escalation_error")):
+            L.append(f"  - book {p['book_id']} {p['title']!r}: {p['escalation_error']}")
     else:
         L.append("Resolve: did not run")
 
