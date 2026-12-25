@@ -8,6 +8,7 @@ unverifiable.
 Deterministic matching path: the file's embedded OPF ISBN is resolved to a Hardcover
 book and compared against the requested work. Files without a resolvable ISBN fall
 back to language model comparison using extracted title, author, and copyright text.
+So does a file whose ISBN names another work with another title than the file's own.
 An ISBN printed on the copyright page never proves a mismatch on its own.
 Matches below confidence thresholds are marked unverifiable.
 """
@@ -80,6 +81,57 @@ def _colophon_match(sig, req_hcid):
     return None, None
 
 
+def _isbn_verdict(requested, isbn, file_book):
+    """The verdict on the Hardcover book that the file's ISBN names."""
+    req_hcid = str(requested["hcid"]) if requested.get("hcid") else None
+    req_title = requested.get("title")
+    file_hcid = str(file_book.get("hcid"))
+    file_title = file_book.get("title")
+    if req_hcid:
+        try:
+            req_book = hardcover.book_by_id(req_hcid)
+        except Exception:
+            req_book = None
+        if req_book:
+            same = _same_work(file_book, req_book)
+            verdict = MATCH if same else MISMATCH
+            rel = "same work as" if same else "different work from"
+            return _result(verdict, 0.97 if same else 0.9,
+                           f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r}; {rel} requested hc#{req_hcid}",
+                           source="isbn-id", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
+        # The requested work did NOT resolve (transient Hardcover failure, or an id
+        # the provider no longer knows). Comparing canonicals is impossible, so the
+        # only safe positive is a raw id match; anything else is HELD, never a
+        # MISMATCH. A same-work/different-edition file legitimately has a different
+        # hcid, and id-equality alone would call it a mismatch -> a wrong hard-delete
+        # of a good book during a provider hiccup. Holding re-queues for a later pass.
+        if file_hcid == req_hcid:
+            return _result(MATCH, 0.95,
+                           f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r}; same id as requested hc#{req_hcid} (requested work did not resolve)",
+                           source="isbn-id", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
+        return _result(UNVERIFIABLE, 0.0,
+                       f"requested hc#{req_hcid} did not resolve; file is hc#{file_hcid} {file_title!r} — cannot confirm same work",
+                       source="req-unresolved", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
+    if req_title:
+        file_auth = ", ".join(file_book.get("authors") or []) or None
+        title_ok = matcher._title_match(file_title or "", req_title)
+        if title_ok and not _authors_agree(requested.get("authors"), file_auth):
+            # Title agrees but the author string doesn't loosely match — could be a
+            # same-titled different work OR just "J.R.R." vs "John Ronald Reuel".
+            # Only a HOLD is safe: a MISMATCH here hard-deletes a correct grab.
+            return _result(UNVERIFIABLE, 0.0,
+                           f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r} ~ requested title, "
+                           f"but by {file_auth!r}, not {requested['authors']!r} — held",
+                           source="author-mismatch", isbn=isbn, file_hcid=file_hcid,
+                           file_title=file_title)
+        verdict = MATCH if title_ok else MISMATCH
+        rel = "~ requested title" if title_ok else "!= requested title"
+        return _result(verdict, 0.80 if title_ok else 0.75,
+                       f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r} {rel} {req_title!r} (no id given)",
+                       source="isbn-title", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
+    return _result(UNVERIFIABLE, 0.0, "no requested identity supplied", source="no-request")
+
+
 def verify(requested, file_path):
     """requested: {"hcid": <id>} (primary) or {"title": ..., "authors": ...} (fallback).
     file_path: the downloaded book file. Returns a verdict dict
@@ -106,53 +158,15 @@ def verify(requested, file_path):
 
     # --- Deterministic path: the file's embedded ISBN resolves to a Hardcover work ---
     if file_book:
-        file_hcid = str(file_book.get("hcid"))
-        file_title = file_book.get("title")
-        if req_hcid:
-            try:
-                req_book = hardcover.book_by_id(req_hcid)
-            except Exception:
-                req_book = None
-            if req_book:
-                same = _same_work(file_book, req_book)
-                verdict = MATCH if same else MISMATCH
-                rel = "same work as" if same else "different work from"
-                return _result(verdict, 0.97 if same else 0.9,
-                               f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r}; {rel} requested hc#{req_hcid}",
-                               source="isbn-id", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
-            # The requested work did NOT resolve (transient Hardcover failure, or an id
-            # the provider no longer knows). Comparing canonicals is impossible, so the
-            # only safe positive is a raw id match; anything else is HELD, never a
-            # MISMATCH. A same-work/different-edition file legitimately has a different
-            # hcid, and id-equality alone would call it a mismatch -> a wrong hard-delete
-            # of a good book during a provider hiccup. Holding re-queues for a later pass.
-            if file_hcid == req_hcid:
-                return _result(MATCH, 0.95,
-                               f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r}; same id as requested hc#{req_hcid} (requested work did not resolve)",
-                               source="isbn-id", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
-            return _result(UNVERIFIABLE, 0.0,
-                           f"requested hc#{req_hcid} did not resolve; file is hc#{file_hcid} {file_title!r} — cannot confirm same work",
-                           source="req-unresolved", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
-        if req_title:
-            file_auth = ", ".join(file_book.get("authors") or []) or None
-            title_ok = matcher._title_match(file_title or "", req_title)
-            if title_ok and not _authors_agree(requested.get("authors"), file_auth):
-                # Title agrees but the author string doesn't loosely match — could be a
-                # same-titled different work OR just "J.R.R." vs "John Ronald Reuel".
-                # Only a HOLD is safe: a MISMATCH here hard-deletes a correct grab.
-                return _result(UNVERIFIABLE, 0.0,
-                               f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r} ~ requested title, "
-                               f"but by {file_auth!r}, not {requested['authors']!r} — held",
-                               source="author-mismatch", isbn=isbn, file_hcid=file_hcid,
-                               file_title=file_title)
-            verdict = MATCH if title_ok else MISMATCH
-            rel = "~ requested title" if title_ok else "!= requested title"
-            return _result(verdict, 0.80 if title_ok else 0.75,
-                           f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r} {rel} {req_title!r} (no id given)",
-                           source="isbn-title", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
-        return _result(UNVERIFIABLE, 0.0, "no requested identity supplied", source="no-request")
+        result = _isbn_verdict(requested, isbn, file_book)
+        # A collection can carry the ISBN of its first book, so an ISBN whose book has
+        # another title than the file cannot prove a mismatch.
+        opf_title = sig.get("opf_title")
+        if (result["verdict"] != MISMATCH or not opf_title
+                or matcher._title_fits(file_book.get("title"), opf_title)):
+            return result
 
-    # --- No resolvable embedded ISBN: identify the file via the resolver's adjudicator
+    # --- No embedded ISBN that settles it: identify the file via the resolver's adjudicator
     # (search Hardcover by the file's own title/author, fold in its colophon text), then
     # compare that work to the requested one. The LLM only ever selects a real candidate. ---
     opf_title, opf_author = sig.get("opf_title"), sig.get("opf_author")

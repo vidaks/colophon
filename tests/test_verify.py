@@ -52,6 +52,30 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["verdict"], verify.MISMATCH)
         self.assertEqual(r["file_hcid"], "555")
 
+    def test_isbn_of_a_book_with_another_title_proves_no_mismatch(self):
+        # An ebook of a trilogy can carry the ISBN of its first book.
+        trilogy, first = _book("1", "The Silo Trilogy"), _book("2", "Wool")
+        sig = {"opf_isbns": ["978"], "opf_title": "The Silo Trilogy", "opf_author": "Hugh Howey"}
+        for found, verdict in (({"action": "propose", "chosen_id": "1", "chosen_title": "The Silo Trilogy",
+                                 "confidence": 0.95}, verify.MATCH),
+                               ({"action": "none", "reason": "no match"}, verify.UNVERIFIABLE)):
+            for requested in ({"hcid": "1"}, {"title": "The Silo Trilogy"}):
+                with mock.patch.object(resolver, "resolve", return_value=found):
+                    r = _run(requested, sig, isbn_map={"978": first}, by_id={"1": trilogy, "2": first})
+                self.assertEqual(r["verdict"], verdict)
+
+    def test_isbn_of_the_file_title_still_proves_a_mismatch(self):
+        sig = {"opf_isbns": ["978"], "opf_title": "Silo - Wool (Book 1)"}
+        with mock.patch.object(resolver, "resolve") as resolve:
+            r = _run({"hcid": "1"}, sig, isbn_map={"978": _book("2", "Wool")}, by_id={"1": _book("1", "Shift")})
+        self.assertEqual(r["verdict"], verify.MISMATCH)
+        resolve.assert_not_called()
+
+    def test_isbn_of_the_requested_work_matches_whatever_the_file_title(self):
+        sig = {"opf_isbns": ["978"], "opf_title": "Check &amp; Mate"}
+        r = _run({"hcid": "1"}, sig, isbn_map={"978": _book("1", "Check & Mate")}, by_id={"1": _book("1", "Check & Mate")})
+        self.assertEqual((r["verdict"], r["source"]), (verify.MATCH, "isbn-id"))
+
     def test_unverifiable_no_file_signal(self):
         r = _run({"hcid": "1"}, None)  # epub.inspect returns None (non-EPUB / unreadable)
         self.assertEqual(r["verdict"], verify.UNVERIFIABLE)
