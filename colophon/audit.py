@@ -8,9 +8,11 @@ Catalogs books in the library and produces a summary report:
   - no-hcid: unidentified books lacking a provider ID
   - duplicates: duplicate copies of the same book
 
-Hardcover queries are cached in memory and rate-limited.
+Hardcover queries are cached in memory and rate-limited. `maintain` runs also keep the
+verdicts that need no action in SQLite, so unchanged books cost no query.
 """
 import os
+import random
 import re
 import time
 from collections import defaultdict
@@ -19,6 +21,9 @@ from . import grimmory, hardcover, matcher
 
 RATE_SLEEP = float(os.environ.get("COLOPHON_RATE_SLEEP", "1.05"))
 LOW_USERS = 50             # below this, an assigned edition is suspect
+# An unchanged book is looked up again after half to all of this, spread per book.
+VERDICT_TTL_DAYS = 14
+_SETTLED = {"ok", "review-lowconf", "review-set"}
 _cache = {}                # hcid -> resolved dict | ("error", msg) | None
 
 
@@ -89,17 +94,35 @@ def find_duplicates(books):
     return sorted(dups, key=lambda d: -len(d["members"]))
 
 
-def run_audit(limit=None):
+def _fingerprint(b):
+    """The fields `audit_book` judges a book by."""
+    return "|".join(((b["hcid"] or "").strip(), re.sub(r"\D", "", b["isbn"] or ""), b["title"]))
+
+
+def run_audit(limit=None, store=None, record=False):
+    """Audit every book. With a `store`, a book whose last verdict needed no action is not
+    looked up again until its title or ids change or the verdict expires. `record` saves
+    new verdicts."""
     books = all_books()
     if limit:
         books = books[:limit]
-    cats = defaultdict(list)
+    known, now = store.audit_verdict_map() if store else {}, time.time()
+    cats, settled = defaultdict(list), []
     for b in books:
         if b["locked"]:
             cats["ok-locked"].append((b, "healed + locked by Colophon"))
             continue
+        fp, row = _fingerprint(b), known.get(b["book_id"])
+        if row and row[0] == fp and row[2] > now:
+            cats[row[1]].append((b, "unchanged since the last lookup"))
+            continue
         cat, reason = audit_book(b)
         cats[cat].append((b, reason))
+        if cat in _SETTLED:
+            ttl = VERDICT_TTL_DAYS * 86400
+            settled.append((b["book_id"], fp, cat, now + random.uniform(ttl / 2, ttl)))
+    if store and record:
+        store.audit_verdict_save(settled)
     return {"total": len(books), "categories": cats, "duplicates": find_duplicates(books)}
 
 
