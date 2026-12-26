@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed
+- **Hardcover quota:** `maintain` and `resolve` looked up every unlocked book on every run, so an hourly schedule used about 4,700 of the 5,000 calls a day for a library with 196 such books. A book that needs no action is now looked up again only when its title or IDs change, or after 7 to 14 days. `--force` still checks every book.
+
 ## [0.4.1] — 2026-12-25
 
 ### Fixed

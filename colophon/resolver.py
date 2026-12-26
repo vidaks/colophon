@@ -284,7 +284,7 @@ def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=No
 
     Books already on the skip-list (resolved to no-match / below-threshold on a prior
     run, title+author unchanged) are filtered out and returned under `skipped` instead
-    of being re-queried. `force` ignores the skip-list; an explicit `book_ids` is always
+    of being re-queried. `force` ignores the skip-list and the cached audit verdicts; an explicit `book_ids` is always
     treated as a deliberate re-check (skip-list bypassed for those)."""
     if apply:
         assert_preconditions(g)
@@ -293,7 +293,7 @@ def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=No
         allb = {b["book_id"]: b for b in audit.all_books()}
         books, stuck = [allb[i] for i in book_ids if i in allb], set()
     else:
-        cats = audit.run_audit(limit=limit)["categories"]
+        cats = audit.run_audit(limit=limit, store=None if force else store, record=apply)["categories"]
         books = [b for b, _ in cats.get("review-misseed", [])]
         # A newer import is left alone: `enrich` may still get it linked by the server.
         stuck = set(store.enrich_stuck_ids()) if store else set()

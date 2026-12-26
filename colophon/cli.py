@@ -366,7 +366,7 @@ def main(argv=None):
         help="apply updates when match confidence is at or above --min-conf",
     )
     rs.add_argument("--min-conf", type=float, default=0.9, help="minimum match confidence required to apply changes")
-    rs.add_argument("--force", action="store_true", help="retry books on the unresolvable skip list")
+    rs.add_argument("--force", action="store_true", help="retry books on the skip list and look up unchanged books again")
     rs.add_argument("--clear-skips", action="store_true", help="clear all unresolvable skip list entries and exit")
     dd = sub.add_parser(
         "dedup",
@@ -417,7 +417,7 @@ def main(argv=None):
         help="minimum confidence threshold to apply resolution matches",
     )
     mt.add_argument("--apply", action="store_true", help="write changes to the server")
-    mt.add_argument("--force", action="store_true", help="retry previously unresolvable books this run")
+    mt.add_argument("--force", action="store_true", help="retry unresolvable books and look up unchanged books again")
     mt.add_argument("--email", action="store_true", help="send daily summary report via email")
     mt.add_argument(
         "--notify",

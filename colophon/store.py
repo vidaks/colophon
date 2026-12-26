@@ -131,6 +131,16 @@ class Store:
                     expires_at REAL NOT NULL
                 )"""
             )
+            # Library-audit verdicts that need no action, so an unchanged book is not
+            # looked up on Hardcover every run.
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS audit_verdict(
+                    book_id INTEGER PRIMARY KEY,
+                    fingerprint TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                )"""
+            )
             # Identified books the series audit can't fix (corrupt name / unhealable
             # variant) — the delete/re-download candidates. `reported` surfaces each in
             # the digest exactly once; a fingerprint change (the metadata moved) re-opens
@@ -338,6 +348,20 @@ class Store:
         cutoff = time.time() if before is None else float(before)
         with self._conn() as c:
             return c.execute("DELETE FROM series_verdict WHERE expires_at < ?", (cutoff,)).rowcount
+
+    # --- library-audit verdict cache ---
+
+    def audit_verdict_map(self):
+        """All cached verdicts as {book_id: (fingerprint, category, expires_at)}."""
+        with self._conn() as c:
+            return {r["book_id"]: (r["fingerprint"], r["category"], r["expires_at"])
+                    for r in c.execute("SELECT * FROM audit_verdict")}
+
+    def audit_verdict_save(self, rows):
+        """Store (book_id, fingerprint, category, expires_at) rows and drop expired ones."""
+        with self._conn() as c:
+            c.executemany("INSERT OR REPLACE INTO audit_verdict VALUES(?,?,?,?)", rows)
+            c.execute("DELETE FROM audit_verdict WHERE expires_at < ?", (time.time(),))
 
     # --- series manual-review list (identified books the audit can't fix) ---
 
