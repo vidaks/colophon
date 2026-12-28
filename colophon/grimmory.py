@@ -32,8 +32,27 @@ BOOKS_ROOT = os.environ.get("COLOPHON_BOOKS_ROOT")
 BOOKSTORE_URL = os.environ.get("COLOPHON_BOOKSTORE_URL")
 
 
+# A refresh of many books has kept the server busy for almost five minutes.
+BUSY_TRIES = 60
+BUSY_WAIT = 5
+
+
 class GrimmoryError(Exception):
     pass
+
+
+class BusyError(GrimmoryError):
+    """The server runs one refresh at a time and is still working on another."""
+
+
+def when_free(start):
+    """Call `start` until the server accepts the refresh, and return its result."""
+    for _ in range(BUSY_TRIES - 1):
+        try:
+            return start()
+        except BusyError:
+            time.sleep(BUSY_WAIT)
+    return start()
 
 
 class Grimmory:
@@ -156,7 +175,8 @@ class Grimmory:
             "options": {"refreshType": "BOOKS", "bookIds": [int(b) for b in book_ids], "refreshOptions": ro},
         })
         if st not in (200, 202):
-            raise GrimmoryError(f"refresh task start returned {st}: {resp[:200]}")
+            error = BusyError if st == 409 else GrimmoryError
+            raise error(f"refresh task start returned {st}: {resp[:200]}")
         return resp
 
     def delete_books(self, book_ids):

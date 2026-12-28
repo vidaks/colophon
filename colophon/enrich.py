@@ -15,6 +15,7 @@ Dry-run by default; --apply submits the refresh request to the server.
 import os
 
 from .grimmory import unseeded_ids  # module attribute on purpose: tests stub enrich.unseeded_ids
+from .grimmory import when_free
 from .heal import assert_preconditions
 
 # Mark an un-seeded book stuck after this many failed sweeps. Default 6 ≈ 3h at the
@@ -34,7 +35,7 @@ def run_enrich(g, store, apply=False, stuck_after=STUCK_AFTER):
     submitted = False
     if apply and active:
         assert_preconditions(g)
-        g.refresh(active, refresh_covers=True, replace_mode="REPLACE_MISSING")
+        when_free(lambda: g.refresh(active, refresh_covers=True, replace_mode="REPLACE_MISSING"))
         submitted = True
     return {"apply": apply, "unseeded": unseeded, "active": active,
             "stuck": sorted(stuck), "submitted": submitted, "stuck_after": stuck_after}
