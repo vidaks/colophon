@@ -8,7 +8,7 @@ import re
 import time
 
 from . import matcher
-from .grimmory import GrimmoryError, snapshot, signature, wait_for_change
+from .grimmory import GrimmoryError, snapshot, signature, wait_for_change, when_free
 from .store import Store
 
 
@@ -44,13 +44,18 @@ def assert_preconditions(g):
     return details
 
 
-def _start_refresh(g, book_id, current):
-    """Start the server refresh for a book whose snapshot is `current`."""
-    if (current or {}).get("isbn_13") or (current or {}).get("isbn_10"):
-        g.refresh([book_id])
-    else:
-        # Other providers can only search by title, and their first hit is often another book.
-        g.refresh([book_id], provider="Hardcover")
+def _start_refresh(g, book_id):
+    """Start the server refresh for a book and return its snapshot from just before."""
+    def start():
+        # Taken again on each try, because the refresh that was running can change this book.
+        current = snapshot(book_id)
+        if (current or {}).get("isbn_13") or (current or {}).get("isbn_10"):
+            g.refresh([book_id])
+        else:
+            # Other providers can only search by title, and their first hit is often another book.
+            g.refresh([book_id], provider="Hardcover")
+        return current
+    return when_free(start)
 
 
 def _put_back(g, book_id, before, refresh):
@@ -71,13 +76,12 @@ def _refresh(g, book_id, before, title=None, must_land=False):
     ConvergenceError is raised (WrongWorkError when the refresh landed on another work,
     so a retry would do the same)."""
     current = snapshot(book_id)
-    pending = signature(current)
     # Space the server refresh past Colophon's preceding Hardcover call to avoid 429 collisions.
     time.sleep(1.2)
-    _start_refresh(g, book_id, current)
-    after = wait_for_change(book_id, pending)
+    started = _start_refresh(g, book_id)
+    after = wait_for_change(book_id, signature(started))
     got = (after or {}).get("title")
-    landed = signature(after) != pending or any(
+    landed = signature(after) != signature(current) or any(
         (after or {}).get(col) != (current or {}).get(col) for _, col in _DETAILS)
     right_title = title is None or matcher._title_match_strict(got, title)
     if right_title and (landed or not must_land):
@@ -217,10 +221,8 @@ def _restore(g, book_id, before, refresh):
     meta, clear = _restore_body(before)
     g.put_metadata(book_id, meta, clear_flags=clear)
     if refresh:
-        current = snapshot(book_id)
-        pending = signature(current)
-        _start_refresh(g, book_id, current)
-        wait_for_change(book_id, pending)
+        started = _start_refresh(g, book_id)
+        wait_for_change(book_id, signature(started))
         g.put_metadata(book_id, meta, clear_flags=clear)
     return snapshot(book_id)
 

@@ -345,7 +345,8 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
         cats[cat].append(rec)
     if apply and regroup:
         try:
-            g.refresh([bid for _, bid in regroup], refresh_covers=False, replace_mode="REPLACE_MISSING")
+            grimmory.when_free(lambda: g.refresh([bid for _, bid in regroup], refresh_covers=False,
+                                                 replace_mode="REPLACE_MISSING"))
             for rec, _ in regroup:
                 rec["applied"] = True
             regrouped = len(regroup)

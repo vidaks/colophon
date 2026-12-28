@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 - **Hardcover quota:** `maintain` and `resolve` looked up every unlocked book on every run, so an hourly schedule used about 4,700 of the 5,000 calls a day for a library with 196 such books. A book that needs no action is now looked up again only when its title or IDs change, or after 7 to 14 days. `--force` still checks every book.
+- **Busy server:** The server runs one metadata refresh at a time and refuses another with a 409. Colophon recorded that as a failed heal. It now waits up to five minutes for the running refresh and then starts its own.
 
 ## [0.4.1] — 2026-12-25
 
