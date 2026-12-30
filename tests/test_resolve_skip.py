@@ -1,4 +1,4 @@
-"""Skip-list logic — pure / SQLite only, no network. Run: python -m unittest -v"""
+"""Skip-list logic — pure / SQLite only, no network."""
 import os
 import tempfile
 import unittest

@@ -1,16 +1,10 @@
-"""Ebook verification: check whether a downloaded file matches a requested book.
+"""Check whether a downloaded ebook is the requested book. Read-only, no server database.
 
-Read-only, standard library only, with no direct server database access.
-Given a requested book identity (Hardcover work ID, or title and author) and a
-downloaded book file, determines whether the file is a match, a mismatch, or
-unverifiable.
+The file's OPF ISBN is resolved on Hardcover and compared with the requested work. Without
+a usable ISBN, or when it names another work with another title than the file's own, the
+language model identifies the file from its title, author and copyright page.
 
-Deterministic matching path: the file's embedded OPF ISBN is resolved to a Hardcover
-book and compared against the requested work. Files without a resolvable ISBN fall
-back to language model comparison using extracted title, author, and copyright text.
-So does a file whose ISBN names another work with another title than the file's own.
-An ISBN printed on the copyright page never proves a mismatch on its own.
-Matches below confidence thresholds are marked unverifiable.
+The acquisition gate deletes a file on MISMATCH, so a doubt must end as UNVERIFIABLE.
 """
 from . import epub, hardcover, languages, matcher
 
@@ -18,8 +12,8 @@ MATCH = "match"
 MISMATCH = "mismatch"
 UNVERIFIABLE = "unverifiable"
 
-# Below this adjudicator confidence the file is held (unverifiable), never matched or
-# rejected on a guess. LLM verdicts are also capped below the deterministic-ISBN 0.97.
+# Below this model confidence the file is held. Model verdicts are capped at 0.9, below the
+# 0.97 of an ISBN match.
 _LLM_MIN = 0.8
 
 
@@ -35,17 +29,14 @@ def _canon(book):
 
 
 def _same_work(a, b):
-    """Two Hardcover book dicts are the same work when their ids or canonicals agree
-    (an edition/duplicate record points at the work via `canonical_id`)."""
+    """Whether two Hardcover books are one work. A duplicate record points at the work via
+    `canonical_id`."""
     return _canon(a) == _canon(b) or str(a.get("hcid")) == str(b.get("hcid"))
 
 
 def _authors_agree(req_authors, file_authors):
-    """True unless BOTH sides are known and disagree. The title fallback needs this:
-    two different works can share a title, and the author is the only requested signal
-    left to tell them apart. Reuses the loose token matcher — it handles 'Last, First'
-    orderings fine. Author name-forms vary wildly (initials vs full name, pen names,
-    translator lists), so a disagreement is grounds to HOLD, never to hard-reject."""
+    """False only when both sides name authors and they disagree. Name forms vary (initials,
+    pen names, translators), so a disagreement may hold a file but never reject it."""
     if not req_authors or not file_authors:
         return True
     return matcher._title_match(file_authors, req_authors)
@@ -117,12 +108,8 @@ def _isbn_verdict(requested, isbn, file_book):
             return _result(verdict, conf,
                            f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r}; {rel} requested hc#{req_hcid}",
                            source="isbn-id", isbn=isbn, file_hcid=file_hcid, file_title=file_title)
-        # The requested work did NOT resolve (transient Hardcover failure, or an id
-        # the provider no longer knows). Comparing canonicals is impossible, so the
-        # only safe positive is a raw id match; anything else is HELD, never a
-        # MISMATCH. A same-work/different-edition file legitimately has a different
-        # hcid, and id-equality alone would call it a mismatch -> a wrong hard-delete
-        # of a good book during a provider hiccup. Holding re-queues for a later pass.
+        # Without the requested work, canonical ids cannot be compared. Another edition of the
+        # same work has another id, so a different id is HELD: a mismatch deletes a good book.
         if file_hcid == req_hcid:
             return _result(MATCH, 0.95,
                            f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r}; same id as requested hc#{req_hcid} (requested work did not resolve)",
@@ -134,9 +121,8 @@ def _isbn_verdict(requested, isbn, file_book):
         file_auth = ", ".join(file_book.get("authors") or []) or None
         title_ok = matcher._title_match(file_title or "", req_title)
         if title_ok and not _authors_agree(requested.get("authors"), file_auth):
-            # Title agrees but the author string doesn't loosely match — could be a
-            # same-titled different work OR just "J.R.R." vs "John Ronald Reuel".
-            # Only a HOLD is safe: a MISMATCH here hard-deletes a correct grab.
+            # Can be another work, or just "J.R.R." vs "John Ronald Reuel", so only a HOLD
+            # is safe.
             return _result(UNVERIFIABLE, 0.0,
                            f"file ISBN {isbn} -> hc#{file_hcid} {file_title!r} ~ requested title, "
                            f"but by {file_auth!r}, not {requested['authors']!r} — held",
@@ -174,7 +160,6 @@ def verify(requested, file_path):
     if not file_book and req_hcid:
         isbn, file_book = _colophon_match(sig, req_hcid)
 
-    # --- Deterministic path: the file's embedded ISBN resolves to a Hardcover work ---
     if file_book:
         result = _isbn_verdict(requested, isbn, file_book)
         # A collection can carry the ISBN of its first book, so an ISBN whose book has
@@ -184,9 +169,7 @@ def verify(requested, file_path):
                 or matcher._title_fits(file_book.get("title"), opf_title)):
             return result
 
-    # --- No embedded ISBN that settles it: identify the file via the resolver's adjudicator
-    # (search Hardcover by the file's own title/author, fold in its colophon text), then
-    # compare that work to the requested one. The LLM only ever selects a real candidate. ---
+    # No ISBN settles it, so the resolver identifies the file.
     opf_title, opf_author = sig.get("opf_title"), sig.get("opf_author")
     if not opf_title:
         return _result(UNVERIFIABLE, 0.0,
@@ -219,9 +202,7 @@ def verify(requested, file_path):
             return _result(verdict, round(min(conf, limit, 0.9), 2),
                            f"file adjudicated -> hc#{chosen} {file_title!r}; {rel} requested hc#{req_hcid}",
                            source="llm-adjudicated", file_hcid=chosen, file_title=file_title)
-        # A work lookup didn't resolve — same reasoning as the deterministic path: only a
-        # raw id match is a safe positive, everything else is HELD (never a MISMATCH that
-        # would delete a good book when the provider is flaky).
+        # As in _isbn_verdict, only an equal id is a safe positive after a failed lookup.
         if chosen == req_hcid:
             return _result(MATCH, round(min(conf, 0.9), 2),
                            f"file adjudicated -> hc#{chosen} {file_title!r}; same id as requested hc#{req_hcid} (a work lookup did not resolve)",
@@ -230,12 +211,9 @@ def verify(requested, file_path):
                        f"file adjudicated -> hc#{chosen} {file_title!r}; requested hc#{req_hcid} or chosen work did not resolve — cannot confirm same work",
                        source="req-unresolved", file_hcid=chosen, file_title=file_title)
     if req_title:
-        # The proposal carries the chosen candidate's authors (resolver includes them),
-        # so no second provider roundtrip is needed here.
         file_auth = ", ".join(prop.get("authors") or []) or None
         title_ok = matcher._title_match(file_title or "", req_title)
         if title_ok and not _authors_agree(requested.get("authors"), file_auth):
-            # Same hold-not-reject rule as the deterministic path above.
             return _result(UNVERIFIABLE, 0.0,
                            f"file adjudicated -> hc#{chosen} {file_title!r} ~ requested title, "
                            f"but by {file_auth!r}, not {requested['authors']!r} — held",

@@ -1,9 +1,4 @@
-"""series_audit categorization + the maintain series phase. No network, no writes.
-Run: python -m unittest -v
-
-audit_one is pure once the Hardcover lookup is stubbed, so most coverage targets it
-directly. The grouping (series-name-missing) path is the new surface (Symptom 1).
-"""
+"""series_audit categorization + the maintain series phase. No network, no writes."""
 import time
 import unittest
 from unittest import mock
@@ -47,8 +42,7 @@ class AuditOne(unittest.TestCase):
         self.assertIsNone(fix)
 
     def test_ungrouped_title_must_corroborate_hcid(self):
-        # An ungrouped MIS-SEED: the hcid's title is a different work. No grouping
-        # write may be derived from a suspect identity → resolver, not a heal.
+        # The hcid's title is a different work, so nothing may be written from it.
         _stub_lookup({"100": {"title": "Foundation and Empire", "series": "Foundation",
                               "position": 2, "isbn": "9780553293357"}})
         b = _row(title="Foundation", series_name="", isbn="9788424117788")
@@ -58,8 +52,7 @@ class AuditOne(unittest.TestCase):
         self.assertIn("does not corroborate", reason)
 
     def test_ungrouped_already_canonical_refreshes_to_rederive(self):
-        # Same ISBN as Hardcover's canonical → no ISBN swap to make, but Hardcover
-        # DOES place it in a series, so a plain REPLACE_MISSING refresh re-derives it.
+        # Already on the canonical ISBN, so a REPLACE_MISSING refresh derives the series.
         _stub_lookup({"100": {"title": "T", "series": "Dune", "position": 1,
                               "isbn": "9780441013593"}})
         cat, reason, fix = series_audit.audit_one(_row(isbn="978-0-441-01359-3"), {})
@@ -68,8 +61,7 @@ class AuditOne(unittest.TestCase):
         self.assertIn("refresh to re-derive", reason)
 
     def test_ungrouped_no_canonical_isbn_refreshes_to_rederive(self):
-        # Hardcover has the series but exposes no canonical ISBN to swap to → the
-        # book's existing ISBN still re-derives the series on a REPLACE_MISSING refresh.
+        # No canonical ISBN to change to, so a REPLACE_MISSING refresh derives the series.
         _stub_lookup({"100": {"title": "T", "series": "Dune", "position": 1, "isbn": None}})
         cat, reason, fix = series_audit.audit_one(_row(isbn="9788424117788"), {})
         self.assertEqual(cat, "series-name-missing")
@@ -97,9 +89,7 @@ class AuditOne(unittest.TestCase):
         self.assertEqual(fix, ("9780441013593", "100"))
 
     def test_number_mismatch_wrong_volume_not_healed(self):
-        # The commonest mis-seed: the wrong VOLUME of the right series. Same series
-        # name, different number, and the hcid's title is a sibling title. Healing
-        # would lock the wrong book — hold the fix; the audit routes it to the resolver.
+        # The wrong VOLUME of the right series: a heal would lock the wrong book.
         _stub_lookup({"100": {"title": "Foundation and Empire", "series": "Foundation",
                               "position": 2, "isbn": "9780553293357"}})
         b = _row(title="Foundation", series_name="Foundation", series_number="1",
@@ -110,9 +100,8 @@ class AuditOne(unittest.TestCase):
         self.assertIn("not auto-healed", reason)
 
     def test_uses_featured_position_not_the_lowest_membership(self):
-        # An Expanse novella: book_by_id's default (lowest) position is 0.1 ("The Expanse
-        # (Chronological)"), but grimmory derives the FEATURED "The Expanse" #2.7. Compare
-        # against featured → number-ok; comparing against 0.1 was a heal that re-fired forever.
+        # The server derives the FEATURED series, so a comparison with the default (lowest)
+        # position would heal this book again on every run.
         _stub_lookup({"100": {
             "title": "Drive", "isbn": "9780356519371",
             "series": "The Expanse (Chronological)", "position": 0.1,  # default (lowest)
@@ -181,8 +170,7 @@ class AuditOne(unittest.TestCase):
         self.assertIsNone(fix)
 
     def test_series_name_variant_heals_when_title_matches(self):
-        # Name differs but the book TITLE corroborates the hcid → it's a stale
-        # variant name; heal to canonical so grimmory re-derives the right one.
+        # The title matches the hcid, so only the series name is wrong.
         _stub_lookup({"100": {"title": "The Way of Kings", "series": "The Stormlight Archive",
                               "position": 1, "isbn": "9780765326355"}})
         b = _row(title="The Way of Kings", series_name="Cosmere Saga",
@@ -237,8 +225,7 @@ class AuditOne(unittest.TestCase):
         self.assertIsNone(fix)
 
     def test_series_mismatch_deferred_when_title_also_differs(self):
-        # Name AND title disagree → the hcid itself is suspect (a real mis-seed):
-        # leave it for the resolver, do NOT lock a wrong identity.
+        # Name AND title disagree, so the hcid is suspect and must not be locked.
         _stub_lookup({"100": {"title": "Dune", "series": "Dune", "position": 1,
                               "isbn": "9780441013593"}})
         b = _row(title="The Hobbit", series_name="Middle-earth", series_number="1")
@@ -500,8 +487,7 @@ class MaintainSeriesPhase(unittest.TestCase):
 
 
 class ManualRenderInstruction(unittest.TestCase):
-    """A surfaced book renders as a verbatim, actionable 'rename FROM → TO' line — not
-    prose — so the notification tells the user exactly what to change in grimmory."""
+    """A manual book renders as a 'rename FROM → TO' line."""
 
     def _res(self, manual):
         return {"ts": "now", "apply": True, "ok": True, "aborted": False, "errors": [],

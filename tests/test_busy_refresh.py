@@ -1,5 +1,4 @@
-"""A server that is still on another refresh answers 409. Colophon waits and tries again.
-Run: python -m unittest -v tests.test_busy_refresh"""
+"""A server that is still on another refresh answers 409. Colophon waits and tries again."""
 import os
 import tempfile
 import unittest

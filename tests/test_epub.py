@@ -1,4 +1,4 @@
-"""EPUB inspection — pure / stdlib only, no network. Run: python -m unittest -v"""
+"""EPUB inspection — pure / stdlib only, no network."""
 import os
 import tempfile
 import unittest

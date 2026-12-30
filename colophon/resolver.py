@@ -1,11 +1,6 @@
-"""Resolve misidentified books using Hardcover search and language model adjudication.
+"""Resolve misidentified books through Hardcover search and a language model.
 
-For books where local metadata disagrees with the current provider match:
-searches Hardcover by title and author, supplies candidates to the language model
-along with popularity and page counts, and determines the matching work.
-The selected ID is strictly validated against the candidate set to prevent
-hallucinations.
-
+The model only picks among the search results, and its answer is checked against them.
 With COLOPHON_ESCALATION_MODEL set, `run_resolve` asks that stronger model about the
 books the first model could not place (see identify.py). `resolve` itself never does,
 because `verify` calls it and the acquisition gate deletes what `verify` rejects.
@@ -55,10 +50,9 @@ def _search_candidates(title, authors):
     return list(merged.values())
 
 AUTO_CONF = 0.9          # auto-apply re-seeds at or above this confidence
-ABORT_ERRORS = 3         # circuit-breaker
-# Days after which a cached-unresolvable book is re-queried anyway. 0 = never
-# (the default): once placed on the skip-list a book is only re-tried when its
-# title/author changes (fingerprint miss) or on an explicit `resolve --force`.
+ABORT_ERRORS = 3         # errors that end a run
+# Days until a skipped book is asked about again. 0: only when its title or author changes,
+# or with --force.
 RETRY_DAYS = int(os.environ.get("COLOPHON_RESOLVE_RETRY_DAYS", "0") or "0")
 ESCALATION_MODEL = os.environ.get("COLOPHON_ESCALATION_MODEL") or None
 ESCALATION_APPLY = os.environ.get("COLOPHON_ESCALATION_APPLY") == "1"
@@ -66,8 +60,7 @@ ESCALATION_DAILY = int(os.environ.get("COLOPHON_ESCALATION_DAILY") or "10")
 
 
 def _fingerprint(book):
-    """The normalized title+author the resolve query is built from. Stable across
-    processes (plain text, not the per-process-salted builtin hash())."""
+    """The normalized title and author. Plain text, because hash() differs per process."""
     return matcher._norm(book.get("title", "")) + " :: " + matcher._norm(book.get("authors", ""))
 
 
@@ -79,8 +72,7 @@ def _expired(last_seen, days=RETRY_DAYS):
 
 
 def _cached_skip(book, skips, days=RETRY_DAYS):
-    """Return the live skip row for this book, or None if it should be re-queried
-    (no entry / title-or-author changed / entry expired)."""
+    """The skip entry that still holds for this book, or None if it must be looked up again."""
     row = skips.get(book["book_id"])
     if row and row["fingerprint"] == _fingerprint(book) and not _expired(row["last_seen"], days):
         return row
@@ -90,7 +82,7 @@ def _cached_skip(book, skips, days=RETRY_DAYS):
 def _record_skip(store, book, p):
     """After an apply-mode resolve, keep the skip-list current for this book."""
     if p.get("applied"):
-        store.skip_clear(book["book_id"])          # resolved — no longer unresolvable
+        store.skip_clear(book["book_id"])
         return
     if (p["action"] == "error" or p.get("escalation_error")
             or (p.get("apply_error") and not p.get("wrong_work"))):
@@ -135,9 +127,9 @@ SCHEMA = {
 
 def _resolve_by_isbn(bid, title, authors, isbns, file_title, origin="OPF", source="epub-opf",
                      same_title=matcher._title_fits):
-    """Deterministic: a file ISBN that resolves to a Hardcover book with the same author
-    and the file's title needs no LLM. Heals to the exact edition (the ISBN-13 from the
-    file) when valid, else the book's canonical ISBN. Returns a propose dict or None."""
+    """Propose the first file ISBN whose Hardcover book has the same author and the file's
+    title, without a model. Heals to that ISBN when it has 13 digits, else to the book's
+    canonical one. Returns None when no ISBN qualifies."""
     for isbn in isbns:
         try:
             cand = hardcover.book_by_isbn(isbn)
@@ -161,8 +153,7 @@ def _resolve_by_isbn(bid, title, authors, isbns, file_title, origin="OPF", sourc
 
 
 def _epub_signals(book_id):
-    """Read-only: the book's local EPUB → epub.inspect() dict, or None. Never raises;
-    None when there is no books root or no readable EPUB."""
+    """epub.inspect() of the book's local EPUB, or None. Never raises."""
     try:
         path = grimmory.epub_path(book_id)
         if not path or not os.path.exists(path):
@@ -173,13 +164,12 @@ def _epub_signals(book_id):
 
 
 def resolve(book, file_signals=None):
-    """book: {book_id, title, authors, hcid, ...}. Returns a proposal dict.
+    """Return a proposal for a book dict with book_id, title and authors.
 
-    With file_signals (from epub.inspect): a real OPF ISBN that resolves to a Hardcover
-    book with the same author and the file's title short-circuits the LLM
-    (source=epub-opf). An ISBN printed on the colophon page does the same only when its
-    book has exactly the file's own OPF title; otherwise the colophon text is folded into
-    the adjudication prompt as extra evidence."""
+    With file_signals (from epub.inspect), an OPF ISBN whose Hardcover book has the same
+    author and the file's title settles it without the model. An ISBN from the colophon page
+    does so only when its book has exactly the file's own OPF title. Otherwise the colophon
+    text goes into the prompt."""
     bid, title, authors = book["book_id"], book["title"], book.get("authors", "")
     if file_signals:
         opf_title = file_signals.get("opf_title")
@@ -274,18 +264,15 @@ def _reopen(row, min_conf):
 
 def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=None,
                 store=None, force=False):
-    """Resolve the given books, or every audit-flagged mis-seed and every book `enrich`
-    gave up on. With apply=True, heal the proposals at confidence >= min_conf via the real
-    heal engine (set the resolved ISBN + id + locks → refresh); the rest stay propose-only.
+    """Resolve the given books, or every audit-flagged mis-seed and every book `enrich` gave
+    up on. With `apply`, heal the proposals at or above min_conf.
 
     With a stronger model configured, it answers for each book still below min_conf, up to
     ESCALATION_DAILY questions a day. Its confirmed proposals, and those for the books
     `enrich` gave up on, are healed only with ESCALATION_APPLY.
 
-    Books already on the skip-list (resolved to no-match / below-threshold on a prior
-    run, title+author unchanged) are filtered out and returned under `skipped` instead
-    of being re-queried. `force` ignores the skip-list and the cached audit verdicts; an explicit `book_ids` is always
-    treated as a deliberate re-check (skip-list bypassed for those)."""
+    Books on the skip list are returned under `skipped` and not looked up. `force` ignores
+    that list and the cached audit verdicts; explicit `book_ids` ignore the list too."""
     if apply:
         assert_preconditions(g)
     explicit = bool(book_ids)
@@ -316,8 +303,7 @@ def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=No
         if i > 0:
             time.sleep(1.0)
         p = resolve(b)
-        # Below the gate (or no match)? Inspect the actual EPUB and re-adjudicate with
-        # its OPF ISBN + colophon as extra signal — the only books that pay for file I/O.
+        # Only a book below the gate pays for file I/O.
         if not p.get("source") and (p["action"] == "none" or (p.get("confidence") or 0) < min_conf):
             sig = _epub_signals(b["book_id"])
             if sig and (sig.get("opf_isbns") or sig.get("colophon_text")):
@@ -340,8 +326,7 @@ def run_resolve(limit=None, book_ids=None, apply=False, min_conf=AUTO_CONF, g=No
         if apply and store:
             _record_skip(store, b, p)
         proposals.append(p)
-        # Adjudication failures (action=error: Anthropic/Hardcover down) count toward
-        # the breaker just like apply failures — an outage must not walk the whole list.
+        # Failed lookups count too, so an outage does not walk the whole list.
         if p["action"] == "error" or p.get("apply_error") or p.get("escalation_error"):
             errors += 1
             if errors >= ABORT_ERRORS:

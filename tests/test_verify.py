@@ -1,5 +1,4 @@
-"""verify() — work-level acquisition gate. Network-free (epub/hardcover mocked).
-Run: python -m unittest -v tests.test_verify"""
+"""verify() — work-level acquisition gate. Network-free (epub/hardcover mocked)."""
 import unittest
 from unittest import mock
 
@@ -30,7 +29,6 @@ def _run_llm(requested, sig, resolve_ret, by_id=None):
 
 class Verify(unittest.TestCase):
     def test_match_by_id(self):
-        # the live Endymion case: file ISBN -> the requested work id
         r = _run({"hcid": "438682"}, {"opf_isbns": ["9780307781925"]},
                  isbn_map={"9780307781925": _book("438682", "The Rise of Endymion")},
                  by_id={"438682": _book("438682", "The Rise of Endymion")})
@@ -179,9 +177,8 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["verdict"], verify.MISMATCH)
 
     def test_title_fallback_author_disagreement_holds(self):
-        # Two works can share a title; a disagreeing author makes the match suspect,
-        # but author name-forms vary too much for a hard reject — HOLD, never MISMATCH
-        # (a MISMATCH would delete a correct grab over "J.R.R." vs "John Ronald Reuel").
+        # Author name forms vary ("J.R.R.", "John Ronald Reuel"), so HOLD, never MISMATCH,
+        # which would delete a correct file.
         r = _run({"title": "Hooked", "authors": "Nir Eyal"}, {"opf_isbns": ["978"]},
                  isbn_map={"978": {**_book("5", "Hooked"), "authors": ["Emily McIntire"]}})
         self.assertEqual(r["verdict"], verify.UNVERIFIABLE)
@@ -194,14 +191,13 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["verdict"], verify.MATCH)
 
     def test_title_fallback_author_name_form_variance_still_matches(self):
-        # Loose author matching tolerates ordering ("Last, First") — shared surname
-        # token satisfies the overlap rule.
+        # Loose author matching tolerates "Last, First".
         r = _run({"title": "Hooked", "authors": "Eyal, Nir"}, {"opf_isbns": ["978"]},
                  isbn_map={"978": {**_book("5", "Hooked"), "authors": ["Nir Eyal"]}})
         self.assertEqual(r["verdict"], verify.MATCH)
 
     def test_title_fallback_author_unknown_degrades_to_title(self):
-        # File side has no authors — the check degrades to title-only, never blocks.
+        # Without file authors, the title alone decides.
         r = _run({"title": "Hooked", "authors": "Nir Eyal"}, {"opf_isbns": ["978"]},
                  isbn_map={"978": _book("5", "Hooked")})
         self.assertEqual(r["verdict"], verify.MATCH)
@@ -216,9 +212,8 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["source"], "author-mismatch")
 
     def test_req_unresolved_holds_not_mismatch(self):
-        # Requested work fails to resolve (provider hiccup) AND the file's id differs:
-        # must HOLD (unverifiable), never MISMATCH — id-equality alone would wrongly
-        # reject a same-work/different-edition file and hard-delete a good book.
+        # Requested work does not resolve and the ids differ: HOLD, never MISMATCH, because
+        # another edition of the same work has another id.
         r = _run({"hcid": "438682"}, {"opf_isbns": ["978"]},
                  isbn_map={"978": _book("999", "Some Edition")},
                  by_id={})  # requested hc#438682 does not resolve
@@ -226,8 +221,7 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["source"], "req-unresolved")
 
     def test_req_unresolved_same_id_still_matches(self):
-        # Requested work fails to resolve but the file's id IS the requested id — the one
-        # safe positive (raw id match), so MATCH rather than a needless hold.
+        # Requested work does not resolve, but an equal id is a safe MATCH.
         r = _run({"hcid": "438682"}, {"opf_isbns": ["978"]},
                  isbn_map={"978": _book("438682", "The Rise of Endymion")},
                  by_id={})
@@ -235,8 +229,7 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["source"], "isbn-id")
 
     def test_llm_req_unresolved_holds_not_mismatch(self):
-        # Same guard on the LLM-adjudicated path: chosen work resolves, requested does not,
-        # ids differ → HOLD, not MISMATCH.
+        # The same HOLD when the model identified the file.
         sig = {"opf_isbns": [], "opf_title": "Some Book", "opf_author": "X"}
         prop = {"action": "propose", "chosen_id": "888238",
                 "chosen_title": "Some Book", "confidence": 0.92}

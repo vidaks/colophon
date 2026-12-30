@@ -1,6 +1,6 @@
 """heal_book convergence — a write only counts as a heal if the locked target ISBN
 actually landed. wait_for_change also returns on TIMEOUT, so its return alone must
-never be recorded as success. Run: python -m unittest -v tests.test_heal"""
+never be recorded as success."""
 import os
 import tempfile
 import unittest

@@ -1,8 +1,5 @@
-"""maintain CLI email paths — no network, no SMTP, no writes. Run: python -m unittest -v
-
-Covers the safety-critical guarantee: a crash before the summary is composed must
-still send the heartbeat email (the `finally` in cmd_maintain). The happy and
-aborted render paths are covered by the render smoke + live runs.
+"""maintain CLI email paths: a crash before the summary exists must still send a mail.
+No network, no SMTP, no writes.
 """
 import argparse
 import unittest
@@ -31,8 +28,7 @@ class CrashStillEmails(unittest.TestCase):
         oversight.send_email, maintain.run_maintain = self._send, self._run
 
     def test_crash_before_summary_still_emails(self):
-        # run_maintain itself swallows phase failures, but an unexpected throw must
-        # not eat the heartbeat: the finally sends a [CRASH] notice, then re-raises.
+        # The finally in cmd_maintain sends a [CRASH] notice, then the error is raised again.
         maintain.run_maintain = _boom
         with self.assertRaises(RuntimeError):
             cli.cmd_maintain(_args(email=True), None, None)
@@ -49,8 +45,8 @@ class CrashStillEmails(unittest.TestCase):
 
 
 class IsNoteworthy(unittest.TestCase):
-    """Only a run that changed something / errored / has a new stuck book pushes;
-    a clean no-op stays silent so a frequent schedule does not spam."""
+    """Only a run that failed or has a book for manual review pushes. Routine heals stay
+    silent."""
 
     def _res(self, **kw):
         d = {"ok": True, "backfill": {"healed": 0}, "resolve": {"proposals": []},

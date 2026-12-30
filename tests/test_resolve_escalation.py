@@ -1,4 +1,4 @@
-"""run_resolve EPUB-escalation glue — pure logic, mocked I/O. Run: python -m unittest -v"""
+"""run_resolve EPUB-escalation glue — pure logic, mocked I/O."""
 import unittest
 from unittest import mock
 

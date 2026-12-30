@@ -122,9 +122,8 @@ class FindRedundantFiles(unittest.TestCase):
         primary_map = {680: 675, 526: 526, 900: 901}
         groups = dedup.find_redundant_files(rows, primary_map.get)
         by_book = {g["book_id"]: [f["file_id"] for f in g["redundant_files"]] for g in groups}
-        # 680: non-primary epub is smaller than primary (1195 <= 2203) -> redundant
-        # 526: non-primary epub is LARGER than primary (1187 > 1078) -> kept!
-        # 900: non-primary mobi has lower format rank than primary epub -> redundant even if larger
+        # 526 is kept: its second epub is larger than the primary. In 900 the lower format
+        # rank makes the mobi redundant, whatever its size.
         self.assertEqual(by_book, {680: [680], 900: [902]})
 
 

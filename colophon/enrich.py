@@ -1,16 +1,8 @@
-"""Initial metadata enrichment for newly imported books.
+"""First metadata lookup for imported books without a provider ID.
 
-Newly imported books often arrive with embedded file metadata only and lack an
-external provider identifier. The server does not automatically query Hardcover
-for watch directory imports, leaving these books without series or provider links.
-This module triggers a REPLACE_MISSING refresh for unlinked books.
-
-To prevent infinite retries for books that cannot be matched (such as self-published
-works or books lacking valid ISBNs), each sweep records its observations. After
-`stuck_after` failed attempts, a book is marked as stuck, excluded from future
-sweeps, and reported once in the daily summary for manual review.
-
-Dry-run by default; --apply submits the refresh request to the server.
+The server does not look up books it imports from a watch directory, so this starts a
+REPLACE_MISSING refresh for them. A book that is still unlinked after `stuck_after` sweeps
+is marked stuck, left out of later sweeps and reported once for manual review.
 """
 import os
 
@@ -18,9 +10,7 @@ from .grimmory import unseeded_ids  # module attribute on purpose: tests stub en
 from .grimmory import when_free
 from .heal import assert_preconditions
 
-# Mark an un-seeded book stuck after this many failed sweeps. Default 6 ≈ 3h at the
-# deployed 30-min cadence — long enough to ride out a Hardcover 429/outage, short
-# enough to surface same-day. Tunable via the environment.
+# Sweeps before a book is marked stuck: enough to outlast a short Hardcover outage.
 STUCK_AFTER = int(os.environ.get("COLOPHON_ENRICH_STUCK_AFTER", "6"))
 
 

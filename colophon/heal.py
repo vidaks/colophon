@@ -1,8 +1,7 @@
-"""Metadata update orchestration: safety checks, dry-run previews, changelog, and rollback.
+"""Metadata writes: safety checks, changelog and rollback.
 
-`heal_book`: writes the canonical ISBN and provider IDs via the REST API, locks those
-fields, and requests a metadata refresh. The server populates remaining details from
-the locked edition. Every change is logged; `revert_run` restores the previous state.
+`heal_book` writes and locks a book's ISBN and provider IDs, then has the server refresh the
+rest from that edition. `revert_run` puts the recorded state back.
 """
 import re
 import time
@@ -35,7 +34,7 @@ def _digits(s):
 
 
 def assert_preconditions(g):
-    """ABORT before any write unless grimmory can't touch book files."""
+    """Raise PreconditionError unless the server settings keep it from changing book files."""
     ok, details = g.preconditions()
     if not ok:
         bad = ", ".join(f"{k}={v}" for k, v in details.items() if v is not False)

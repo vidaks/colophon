@@ -1,8 +1,7 @@
-"""Daily maintenance run: execute backfill, resolve, and series audits in one pass.
+"""One maintenance run: backfill, resolve, dedup, series audit and upcoming sequels.
 
-Runs all maintenance phases with error isolation so a failure in one phase does
-not prevent subsequent phases from executing. Generates a summary report of
-applied changes and manual review items.
+A failure in one phase does not stop the next. The summary lists the changes and the books
+that need a person.
 """
 import os
 import shlex
@@ -40,8 +39,7 @@ def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
     except Exception as e:  # noqa: BLE001
         res["ok"] = False
         res["errors"].append(f"resolve: {str(e)[:200]}")
-    # Dedup: remove redundant duplicate copies (preserving progress and most complete
-    # file) before series_audit so losers don't linger in dup-overlap.
+    # Before the series audit, so that deleted copies do not show up there as dup-overlap.
     if not apply or dedup.maintain_enabled():
         try:
             res["dedup"] = dedup.run(g=g, store=store, apply=apply)
@@ -50,8 +48,6 @@ def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
         except Exception as e:  # noqa: BLE001
             res["ok"] = False
             res["errors"].append(f"dedup: {str(e)[:200]}")
-    # Series: numbering + grouping. Auto-heals clean number-mismatch/number-missing
-    # and the ungrouped series-name-missing cases; series-mismatch stays for resolve.
     try:
         res["series"] = series_audit.run(apply=apply, g=g, store=store)
         if res["series"]["errors"]:
@@ -59,19 +55,16 @@ def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
     except Exception as e:  # noqa: BLE001
         res["ok"] = False
         res["errors"].append(f"series: {str(e)[:200]}")
-    # Informational only — upcoming sequel scans and alerts must never fail the run.
+    # The rest is informational and must never fail the run.
     try:
         res["upcoming"] = upcoming.run(store, apply=apply, force=force)
     except Exception as e:  # noqa: BLE001
         res["upcoming_error"] = str(e)[:200]
-    # Informational only — surfacing the enrich stuck-list must never fail the run.
     res["stuck"] = []
     try:
         res["stuck"] = _gather_stuck(store)
     except Exception as e:  # noqa: BLE001
         res["stuck_error"] = str(e)[:200]
-    # Identified books the audit can't fix (corrupt name / unhealable variant), each
-    # surfaced once with a UI deep-link — the delete/re-download candidates.
     res["manual"] = []
     try:
         for m in (res.get("series") or {}).get("manual", []):
@@ -82,8 +75,7 @@ def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
 
 
 def _gather_stuck(store):
-    """The actionable manual-review list: un-seeded books the enrich sweep gave up
-    on and has not yet surfaced. Decorated with title/author/isbn + a UI deep-link."""
+    """Stuck books that no summary has listed yet, with title, authors, ISBN and link."""
     rows = store.enrich_stuck_unreported()
     if not rows:
         return []
@@ -114,20 +106,16 @@ def _healed_count(res):
 
 
 def is_noteworthy(res):
-    """Whether a run is worth pushing. Routine heals/changes stay SILENT — the system is
-    trusted to fix what it can, and a wrong change is something you notice yourself. Only
-    a crash, a phase failure, or a book the automation CAN'T fix (a new delete/re-download
-    candidate, identified or un-seeded) breaks the silence — that is the human's call."""
+    """Whether a run is worth a push: a crash, a failed phase, or a book the automation cannot
+    fix. Routine heals stay silent."""
     if res is None or not res.get("ok", True):
         return True
     return bool(res.get("manual")) or bool(res.get("stuck"))
 
 
 def push(title, body):
-    """Send a notification through COLOPHON_NOTIFY_CMD — the command is invoked with
-    the title as its last argument and the body on stdin, so the deployment wires it
-    to whatever push channel it wants (e.g. an ntfy publisher) without colophon
-    knowing the channel. Best-effort; returns (ok, detail). No command set = no-op."""
+    """Run COLOPHON_NOTIFY_CMD with the title as its last argument and the body on stdin.
+    Returns (ok, detail) and never raises."""
     cmd = os.environ.get("COLOPHON_NOTIFY_CMD")
     if not cmd:
         return False, "COLOPHON_NOTIFY_CMD unset"
@@ -183,7 +171,6 @@ def render_summary(res):
                      f"(conf {p.get('confidence')})")
         for p in refused:
             L.append(f"  - book {p['book_id']} {p['title']!r} not changed: {p['apply_error']}")
-        # New + standing below-threshold matches are the actionable items (human nudge).
         standing = [(p["book_id"], p.get("title"), p.get("chosen_title"), p.get("chosen_id"),
                      p.get("isbn"), basis(p.get("confidence"), p.get("confirmed"))) for p in proposed]
         standing += [(s["book_id"], s.get("title"), s.get("chosen_title"), s.get("chosen_id"),

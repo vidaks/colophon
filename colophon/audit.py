@@ -1,15 +1,8 @@
-"""Library-wide metadata audit (read-only; writes nothing to the server).
+"""Library-wide metadata audit. Read-only on the server.
 
-Catalogs books in the library and produces a summary report:
-  - mis-seeds: provider title disagrees with the local book title
-  - sets/omnibus: collections or boxed sets
-  - low-confidence: matching title on an obscure or non-canonical edition
-  - heal-isbn: valid identity with missing or broken ISBN
-  - no-hcid: unidentified books lacking a provider ID
-  - duplicates: duplicate copies of the same book
-
-Hardcover queries are cached in memory and rate-limited. `maintain` runs also keep the
-verdicts that need no action in SQLite, so unchanged books cost no query.
+Sorts every book into a category (see `audit_book`) and lists duplicate copies. Hardcover
+answers are cached in memory and rate-limited. With a store, verdicts that need no action
+are kept in SQLite, so an unchanged book costs no query.
 """
 import os
 import random
@@ -61,9 +54,9 @@ def audit_book(b):
     if (cand.get("users_count") or 0) < LOW_USERS:
         flags.append(f"obscure (users={cand['users_count']})")
     if len(re.sub(r"\D", "", isbn)) != 13:
-        # Only the broken-ISBN band leads to a write, so only here does loose-vs-strict
-        # matter (mirrors matcher.propose — a valid-ISBN book with a decorated title
-        # must stay ok, not be fed to the resolver every night).
+        # Backfill heals these books, so the title needs the strict match, as in
+        # matcher.propose. With a valid ISBN, a decorated title must stay ok, or the resolver
+        # would get the book on every run.
         if not matcher._title_match_strict(title, cand["title"]):
             return "review-misseed", f"title only loosely matches hcid: {title!r} vs {cand['title']!r}"
         return "heal-isbn", f"identity ok, ISBN broken/missing ({isbn or 'none'})"
@@ -72,14 +65,13 @@ def audit_book(b):
     return "ok", "matches"
 
 
-# Re-export; the survey SQL lives in the grimmory seam. Kept as a module attribute
-# because the resolver (and tests) reach it as audit.all_books.
+# The resolver and the tests reach the survey as audit.all_books.
 all_books = grimmory.all_books
 
 
 def find_duplicates(books):
-    """Group by normalized title+author; return groups with >1 book, with a
-    suggested keeper (largest file = most complete; tie-break newest)."""
+    """Groups of books with the same normalized title and author. The suggested keeper is the
+    largest file, then the newest."""
     groups = defaultdict(list)
     for b in books:
         key = matcher._norm(b["title"]) + " :: " + matcher._norm(b["authors"])

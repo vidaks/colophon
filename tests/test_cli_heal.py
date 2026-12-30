@@ -1,5 +1,4 @@
-"""The heal command's arguments: an ISBN, a Hardcover ID, or both. No network, no writes.
-Run: python -m unittest -v tests.test_cli_heal"""
+"""The heal command's arguments: an ISBN, a Hardcover ID, or both. No network, no writes."""
 import contextlib
 import io
 import os
