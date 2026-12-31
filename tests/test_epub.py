@@ -49,6 +49,27 @@ def _write_epub(path, opf, with_copyright=True):
             z.writestr("OEBPS/copyright.xhtml", COPYRIGHT)
 
 
+class Details(unittest.TestCase):
+    def test_values_are_plain_words_and_every_identifier_counts(self):
+        path = os.path.join(tempfile.mkdtemp(), "b.epub")
+        _write_epub(path, _opf([
+            '<dc:identifier opf:scheme="MOBI-ASIN">B00B2QZH68</dc:identifier>',
+            '<dc:identifier>amazon:B00BUYGSNS</dc:identifier>',
+            '<dc:subject>Science Fiction &amp;amp; Fantasy</dc:subject><dc:subject>Anthologies</dc:subject>',
+            '<dc:description>&lt;p&gt;Chris &lt;em&gt;Shane&lt;/em&gt;&amp;#8217;s case&lt;/p&gt;</dc:description>']))
+        self.assertEqual(epub.details(path), {
+            "description": {"chris shane s case"}, "publisher": {"tor"}, "published_date": {"2014 08 26"},
+            "language": set(), "asin": {"b00b2qzh68", "b00buygsns"},
+            "categories": {"science fiction fantasy", "anthologies"}})
+        self.assertEqual(epub.plain("<div>Chris Shane’s <b>case</b></div>"), "chris shane s case")
+
+    def test_no_readable_file_has_no_details(self):
+        path = os.path.join(tempfile.mkdtemp(), "b.epub")
+        with open(path, "w") as f:
+            f.write("not a zip")
+        self.assertEqual((epub.details(path), epub.details(None)), ({}, {}))
+
+
 class Inspect(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()

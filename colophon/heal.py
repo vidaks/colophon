@@ -7,8 +7,8 @@ import re
 import time
 import urllib.error
 
-from . import matcher
-from .grimmory import GrimmoryError, snapshot, signature, wait_for_change, when_free
+from . import epub, matcher
+from .grimmory import GrimmoryError, epub_path, snapshot, signature, wait_for_change, when_free
 from .store import Store
 
 
@@ -27,6 +27,11 @@ class WrongWorkError(ConvergenceError):
 _DETAILS = (
     ("subtitle", "subtitle"), ("description", "description"), ("pageCount", "page_count"),
     ("publisher", "publisher"), ("googleId", "google_id"),
+)
+# What the server also reads from an EPUB when it adds the book.
+_FILE_DETAILS = (
+    ("description", "description"), ("publisher", "publisher"), ("publishedDate", "published_date"),
+    ("language", "language"), ("asin", "asin"), ("categories", "categories"),
 )
 
 
@@ -68,6 +73,25 @@ def _put_back(g, book_id, before, refresh):
         return f"restoring the previous metadata failed: {str(e)[:120]}"
 
 
+def _keep_file_details(g, book_id, before, after):
+    """Put back the details that a refresh emptied, if the book's EPUB has the same value, and
+    return the new snapshot. Another old value can come from the book's previous, wrong entry."""
+    lost = [(key, col) for key, col in _FILE_DETAILS if before.get(col) and not (after or {}).get(col)]
+    in_file = epub.details(epub_path(book_id)) if lost else {}
+    keep = {}
+    for key, col in lost:
+        old = before[col]
+        if isinstance(old, list):
+            keep[key] = [value for value in old if epub.plain(value) in in_file.get(col, ())]
+        elif epub.plain(old) in in_file.get(col, ()):
+            keep[key] = old
+    keep = {key: value for key, value in keep.items() if value}
+    if not keep:
+        return after
+    g.put_metadata(book_id, keep)
+    return snapshot(book_id)
+
+
 def _refresh(g, book_id, before, title=None, must_land=False):
     """Refresh a book and return its new snapshot.
 
@@ -85,7 +109,7 @@ def _refresh(g, book_id, before, title=None, must_land=False):
         (after or {}).get(col) != (current or {}).get(col) for _, col in _DETAILS)
     right_title = title is None or matcher._title_match_strict(got, title)
     if right_title and (landed or not must_land):
-        return after
+        return _keep_file_details(g, book_id, before, after)
     outcome = _put_back(g, book_id, before, refresh=landed)
     if landed:
         raise WrongWorkError(f"refresh returned {got!r}, not {title!r}; {outcome}")
@@ -210,7 +234,8 @@ _RESTORED_FIELDS = (
     ("isbn13", "isbn_13"), ("isbn10", "isbn_10"),
     ("hardcoverBookId", "hardcover_book_id"), ("hardcoverId", "hardcover_id"),
     ("seriesName", "series_name"), ("seriesNumber", "series_number"),
-    ("seriesTotal", "series_total"),
+    ("seriesTotal", "series_total"), ("asin", "asin"),
+    ("publishedDate", "published_date"), ("categories", "categories"),
 )
 _RESTORED_LOCKS = (
     ("isbn13Locked", "isbn_13_locked"), ("isbn10Locked", "isbn_10_locked"),
@@ -231,7 +256,7 @@ def _restore_body(before):
     for key, col in _RESTORED_FIELDS:
         if col not in before:
             continue
-        if before[col] in (None, ""):
+        if before[col] in (None, "", []):
             clear[key] = True
         else:
             meta[key] = before[col]

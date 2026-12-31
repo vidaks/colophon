@@ -214,7 +214,7 @@ class Grimmory:
 SNAPSHOT_COLS = [
     "title", "subtitle", "series_name", "series_number", "series_total",
     "isbn_13", "isbn_10", "hardcover_book_id", "hardcover_id", "page_count",
-    "language", "description", "publisher", "google_id", "cover_updated_on",
+    "language", "description", "publisher", "google_id", "asin", "published_date", "cover_updated_on",
     "isbn_13_locked", "isbn_10_locked", "hardcover_book_id_locked", "hardcover_id_locked",
     "series_name_locked", "series_number_locked",
     "subtitle_locked", "description_locked", "page_count_locked", "publisher_locked", "google_id_locked",
@@ -293,6 +293,10 @@ def snapshot(book_id):
         "FROM book_metadata_author_mapping m JOIN author a ON a.id=m.author_id "
         f"WHERE m.book_id={bid};"
     ).strip()
+    snap["categories"] = json.loads(_db(
+        "SELECT IFNULL(JSON_ARRAYAGG(c.name ORDER BY c.name),'[]') "
+        "FROM book_metadata_category_mapping m JOIN category c ON c.id=m.category_id "
+        f"WHERE m.book_id={bid};", raw=True) or "[]")
     return snap
 
 

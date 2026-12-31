@@ -2,6 +2,7 @@
 import os
 import re
 import zipfile
+from html import unescape
 
 from . import languages
 
@@ -68,15 +69,48 @@ def _dc(opf, tag):
     return _strip(m.group(1)) if m else None
 
 
+def _open(path):
+    """(zip file, OPF path, OPF text). Raises when the file is not a readable EPUB."""
+    z = zipfile.ZipFile(path)
+    container = z.read('META-INF/container.xml').decode('utf-8', 'replace')
+    opf_path = re.search(r'full-path="([^"]+)"', container).group(1)
+    return z, opf_path, z.read(opf_path).decode('utf-8', 'replace')
+
+
+def plain(text):
+    """The words of a text or HTML value, to compare a file's value with a server's."""
+    return re.sub(r'\W+', ' ', _strip(unescape(unescape(str(text))))).strip().casefold()
+
+
+def details(path):
+    """The OPF values that a server also stores: {snapshot column: {plain(value), ...}}. Empty
+    when there is no readable file."""
+    try:
+        opf = _open(path)[2]
+    except Exception:
+        return {}
+
+    def values(tag, part=lambda text: text):
+        found = re.findall(rf'(?is)<dc:{tag}\b[^>]*>(.*?)</dc:{tag}>', opf)
+        return {plain(part(text.strip())) for text in found} - {""}
+
+    return {
+        "description": values("description"),
+        "publisher": values("publisher"),
+        "published_date": values("date", lambda text: text[:10]),
+        "language": values("language"),
+        # Calibre can write the scheme before the value, as in `amazon:B00BUYGSNS`.
+        "asin": values("identifier", lambda text: text.rsplit(":", 1)[-1]),
+        "categories": values("subject"),
+    }
+
+
 def inspect(path):
     """Return the file's signals as a dict, or None when its container, OPF or a page is corrupt.
 
     `colophon_text` is "" when no page looks like a copyright page."""
     try:
-        z = zipfile.ZipFile(path)
-        container = z.read('META-INF/container.xml').decode('utf-8', 'replace')
-        opf_path = re.search(r'full-path="([^"]+)"', container).group(1)
-        opf = z.read(opf_path).decode('utf-8', 'replace')
+        z, opf_path, opf = _open(path)
     except Exception:
         return None
 

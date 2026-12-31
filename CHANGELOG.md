@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Fixed
+- **Lost details:** A heal emptied the description, publisher, publication date, language, ASIN and categories when Hardcover had no value for them, also when the old value was right. Colophon now puts an old value back if the book's EPUB has the same one. A failed heal and `revert` now restore the publication date, ASIN and categories too.
 - **Hardcover quota:** `maintain` and `resolve` looked up every unlocked book on every run, so an hourly schedule used about 4,700 of the 5,000 calls a day for a library with 196 such books. A book that needs no action is now looked up again only when its title or IDs change, or after 7 to 14 days. `--force` still checks every book.
 - **Busy server:** The server runs one metadata refresh at a time and refuses another with a 409. Colophon recorded that as a failed heal. It now waits up to five minutes for the running refresh and then starts its own.
 - **Corrupt EPUB:** `verify` ended in a traceback on a file with an unreadable page. The file now gets the verdict `unverifiable`.
