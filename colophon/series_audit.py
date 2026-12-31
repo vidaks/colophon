@@ -60,11 +60,16 @@ def _isbn_digits(s):
 
 
 def _fingerprint(b):
-    """The fields that open a cached verdict again when they change. Title and locks are not
-    among them, so such a change is seen only when the verdict expires."""
+    """The fields that put a book on the manual list back in the summary when they change."""
     return "|".join((
         (b["hcid"] or ""), _isbn_digits(b["isbn"]),
         (b["series_name"] or "").strip().lower(), str(b["series_number"] or "").strip()))
+
+
+def _cache_key(b):
+    """Every field `audit_one` judges a book by. A change opens its cached verdict again."""
+    locks = "".join("1" if b.get(k) else "0" for k in ("num_locked", "name_locked", "isbn_locked"))
+    return "|".join((_fingerprint(b), locks, b["series_name"], b["title"]))
 
 
 def _verdict_expiry():
@@ -245,18 +250,18 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
     if apply:
         assert_preconditions(g)
     run_id = (store.new_run_id() + "-seriesnum") if (apply and store) else None
-    verdict_cache = {} if (force or store is None) else store.series_verdict_map()
+    verdict_cache = {} if store is None else store.series_verdict_map()
     now = time.time()
     cats = defaultdict(list)
     healed, regrouped, errors, cached_hits = 0, 0, 0, 0
     regroup = []       # (rec, book_id) — REPLACE_MISSING batch
     for b in sorted(books, key=lambda x: (x["series_name"], _as_float(x["series_number"]) or 0)):
-        fp = _fingerprint(b)
+        fp = _cache_key(b)
         hit = verdict_cache.get(b["book_id"])
         # Other books decide whether a shared hcid is a dup-overlap, so it is never taken
         # from the cache.
         unique_hcid = not b["hcid"] or hcid_counts.get(b["hcid"], 0) <= 1
-        if hit and hit[0] == fp and hit[2] > now and unique_hcid:
+        if hit and not force and hit[0] == fp and hit[2] > now and unique_hcid:
             cats[hit[1]].append({"book": b, "reason": "cached — settled, not re-queried",
                                  "fix": None, "applied": False, "cached": True})
             cached_hits += 1

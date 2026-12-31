@@ -357,8 +357,31 @@ class VerdictCache(unittest.TestCase):
         series_audit.grimmory._db, series_audit.audit._book_by_id = self._db, self._lookup
 
     def _fp(self):
-        return series_audit._fingerprint(
-            {"hcid": "100", "isbn": "9780441013593", "series_name": "Dune", "series_number": "5"})
+        return series_audit._cache_key(
+            _row(title="Dune 5", isbn="9780441013593", series_name="Dune", series_number="5"))
+
+    def test_changed_title_spelling_or_lock_is_requeried(self):
+        base = "9\tDune 5\t100\tDune\t5\t9780441013593\t0\t0\t0"
+        for row in (base.replace("Dune 5", "Dune Messiah"), base.replace("\tDune\t", "\tDUNE\t"),
+                    *(base[:-5] + locks for locks in ("1\t0\t0", "0\t1\t0", "0\t0\t1"))):
+            store = _FakeStore({9: (self._fp(), "number-ok", time.time() + 1e6)})
+            self.lookups.clear()
+            with mock.patch.object(series_audit.grimmory, "_db",
+                                   lambda sql: "" if "series_name IS NULL OR" in sql else row):
+                series_audit.run(store=store)
+            self.assertEqual(len(self.lookups), 1, row)
+
+    def test_forced_run_drops_a_verdict_that_no_longer_holds(self):
+        store = _FakeStore({9: (self._fp(), "number-ok", time.time() + 1e6)})
+        with mock.patch.object(series_audit.audit, "_book_by_id", return_value={
+                "series": "Dune", "position": 6, "isbn": "9780441013593", "title": "Dune 5"}):
+            series_audit.run(store=store, force=True)
+        self.assertEqual(store.deletes, [9])
+
+    def test_unchanged_book_with_a_fresh_entry_is_not_requeried(self):
+        store = _FakeStore({9: (self._fp(), "number-ok", time.time() + 1e6)})
+        series_audit.run(store=store)
+        self.assertEqual(self.lookups, [])
 
     def test_miss_caches_then_hit_skips_the_lookup(self):
         store = _FakeStore()
@@ -472,6 +495,12 @@ class MaintainSeriesPhase(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["series"]["healed"], 1)
         self.assertIn("Series (numbering + grouping)", maintain.render_summary(res))
+
+    def test_force_reaches_the_series_audit(self):
+        for force in (True, False):
+            with mock.patch.object(maintain.series_audit, "run", return_value={"errors": 0}) as run:
+                maintain.run_maintain(None, None, apply=False, force=force)
+            self.assertEqual(run.call_args.kwargs.get("force"), force)
 
     def test_series_failure_isolated(self):
         def _boom(**k):

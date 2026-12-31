@@ -49,7 +49,7 @@ def run_maintain(g, store, limit=20, min_conf=0.9, apply=False, force=False):
             res["ok"] = False
             res["errors"].append(f"dedup: {str(e)[:200]}")
     try:
-        res["series"] = series_audit.run(apply=apply, g=g, store=store)
+        res["series"] = series_audit.run(apply=apply, g=g, store=store, force=force)
         if res["series"]["errors"]:
             res["ok"] = False
     except Exception as e:  # noqa: BLE001
