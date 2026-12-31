@@ -39,7 +39,7 @@ The server then fills in all remaining metadata from the locked edition.
 
 When Hardcover has no ISBN for a work, or only ISBNs of editions in a language that is not allowed, Colophon clears the stored ISBNs and locks them empty, because the server looks up a stored ISBN before the Hardcover ID. The refresh then uses only Hardcover, because other providers would search by title and can return a different book.
 
-When a book gets another Hardcover ID or loses its ISBN, Colophon also clears the old subtitle, description, page count, publisher and Google ID, because the server keeps an old value that Hardcover cannot replace. It keeps locked fields, and puts the old values back if the refresh fails. If a refresh from `resolve` or `series-audit` brings back a different title than expected, Colophon restores the recorded title, description, series and identifiers and logs the update as failed.
+When a book gets another Hardcover ID or loses its ISBN, Colophon also clears the old subtitle, description, page count, publisher and Google ID, because the server keeps an old value that Hardcover cannot replace. It keeps locked fields, and puts the old values back if the refresh fails. If the description, publisher, publication date, language, ASIN or categories are empty after the refresh, Colophon puts back each old value that the book's EPUB also has. This needs `COLOPHON_BOOKS_ROOT`. If a refresh from `resolve` or `series-audit` brings back a different title than expected, Colophon restores the recorded title, description, series and identifiers and logs the update as failed.
 
 ## Requirements
 
@@ -84,7 +84,7 @@ Colophon reads its settings from environment variables and does not load a `.env
 | `COLOPHON_ESCALATION_DAILY` | Maximum number of books per day that the stronger model is asked about (default: `10`) |
 | `COLOPHON_DB`, `COLOPHON_REPORTS` | Storage paths for the SQLite changelog and generated reports (default: the checkout, or `~/.local/state/colophon/` for an installed package) |
 | `COLOPHON_RESOLVE_RETRY_DAYS` | Number of days before retrying previously unmatched books (default: `0`, only when the title or author changes) |
-| `COLOPHON_BOOKS_ROOT` | Host path to the ebook library. When set, `resolve` can inspect local EPUB files for metadata if online matching confidence is low |
+| `COLOPHON_BOOKS_ROOT` | Host path to the ebook library. When set, `resolve` can inspect local EPUB files for metadata if online matching confidence is low, and a heal keeps the old details that the EPUB confirms |
 | `COLOPHON_BOOKSTORE_URL` | Public web address of the book server. Used to generate links to books in summary reports |
 | `COLOPHON_ENRICH_STUCK_AFTER` | Number of failed match attempts before marking an import as stuck (default: `6`) |
 | `COLOPHON_ALLOWED_LANGUAGES` | Comma-separated ISO language codes allowed by `verify` prose detection and for Hardcover editions (default for editions: `en`). A translated edition in another language is not used, so set this for a library in another language |
@@ -153,7 +153,7 @@ python3 -m colophon.cli revert <run_id> --apply
 
 Keep two considerations in mind:
 
-1. **What `revert` cannot undo:** The `enrich` command only asks the server to fill empty fields. Its refreshes are not in the changelog, so `revert` cannot undo them. The `series-audit` refresh that fills in a missing series name is in the changelog, but `revert` empties only the fields that the changelog holds. Filled-in authors, categories and publication dates, for example, stay. Books and files that `dedup` deletes cannot be restored either.
+1. **What `revert` cannot undo:** The `enrich` command only asks the server to fill empty fields. Its refreshes are not in the changelog, so `revert` cannot undo them. The `series-audit` refresh that fills in a missing series name is in the changelog, but `revert` empties only the fields that the changelog holds. Filled-in authors and tags, for example, stay. Books and files that `dedup` deletes cannot be restored either.
 2. **Third-party data:** `resolve` and `verify` send book titles and author names to Hardcover and Anthropic. For an uncertain match they also send the EPUB's copyright page to Anthropic, and with `COLOPHON_ESCALATION_MODEL` set `resolve` sends the opening pages as well (up to 6,000 characters). `maintain` runs `resolve`. The other commands send only Hardcover IDs to Hardcover, but every refresh, also the one that `enrich` starts, makes the book server query its own metadata providers. Do not run `resolve`, `verify` or `maintain` on books whose titles you do not wish to send to external APIs.
 
 ## Architecture and Portability

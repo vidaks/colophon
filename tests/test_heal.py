@@ -164,13 +164,7 @@ class LiveBook:
         return dict(self.book)
 
 
-class RefreshedTitle(unittest.TestCase):
-    CENTAUR = {"title": "Death Of The Centaur", "subtitle": None, "isbn_13": "9783453156395",
-               "isbn_13_locked": 0, "hardcover_book_id": "2189648", "hardcover_id": "orphans",
-               "series_name": "Hyperion Cantos", "series_number": 4.5, "page_count": 46,
-               "cover_updated_on": "a"}
-    WRONG = {"title": "The Fall of Hyperion", "series_number": 2, "page_count": 530, "cover_updated_on": "b"}
-
+class LiveBookCase(unittest.TestCase):
     def setUp(self):
         self.store = Store(path=os.path.join(tempfile.mkdtemp(), "t.db"))
 
@@ -183,6 +177,14 @@ class RefreshedTitle(unittest.TestCase):
         a, b, c = self._patched(g)
         with a, b, c:
             return fn(g, self.store, "run-t", 922, *args, **kw)
+
+
+class RefreshedTitle(LiveBookCase):
+    CENTAUR = {"title": "Death Of The Centaur", "subtitle": None, "isbn_13": "9783453156395",
+               "isbn_13_locked": 0, "hardcover_book_id": "2189648", "hardcover_id": "orphans",
+               "series_name": "Hyperion Cantos", "series_number": 4.5, "page_count": 46,
+               "cover_updated_on": "a"}
+    WRONG = {"title": "The Fall of Hyperion", "series_number": 2, "page_count": 530, "cover_updated_on": "b"}
 
     def _heal(self, g):
         return self._run(g, heal.heal_book, None, "1171070", "the-death-of-the-centaur",
@@ -291,6 +293,79 @@ class RefreshedTitle(unittest.TestCase):
         with a, b, c:
             heal.revert_run(g, self.store, "run-t", dry_run=False)
         self.assertEqual(g.book["title"], "Łańcuch dowodzenia")
+
+
+class FileDetails(LiveBookCase):
+    """A novella linked to a business book. The refresh empties what Hardcover does not have."""
+    RUNNER = {"title": "The Runner", "isbn_13": "9780748129010", "hardcover_book_id": "788268",
+              "subtitle": "Why putting everything in its place isn't such a bright idea", "page_count": 161,
+              "description": "<p>A <em>Silo</em> story</p>", "publisher": "Podium", "language": "en",
+              "asin": "B00BUYGSNS", "published_date": "2013-01-16", "categories": ["Business", "Science Fiction"]}
+    EMPTIED = {"title": "The Runner", "page_count": 57, "description": None, "publisher": None, "language": "en",
+               "asin": None, "published_date": "2013-01-01", "categories": []}
+    IN_FILE = {"description": {"a silo story"}, "publisher": {"podium"}, "published_date": {"2013 01 16"},
+               "language": {"en"}, "asin": {"b00b2qzh68", "b00buygsns"}, "categories": {"science fiction"}}
+
+    def _run(self, g, fn, *args, in_file=IN_FILE, **kw):
+        with mock.patch.object(heal, "epub_path", return_value="book.epub"), \
+             mock.patch.object(heal.epub, "details", return_value=in_file):
+            return super()._run(g, fn, *args, **kw)
+
+    def _heal_runner(self, g, **kw):
+        return self._run(g, heal.heal_book, None, "479835", "the-runner", dry_run=False, title="The Runner", **kw)
+
+    def test_values_that_the_file_confirms_are_put_back(self):
+        g = LiveBook(self.RUNNER, self.EMPTIED)
+        after = self._heal_runner(g)["after"]
+        for col in ("description", "publisher", "asin"):
+            self.assertEqual(g.book[col], self.RUNNER[col], col)
+        self.assertEqual(g.book["categories"], ["Science Fiction"])
+        self.assertIsNone(g.book["subtitle"])
+        self.assertEqual((g.book["page_count"], g.book["published_date"]), (57, "2013-01-01"))
+        self.assertEqual(after["description"], self.RUNNER["description"])
+
+    def test_values_that_the_file_does_not_have_stay_empty(self):
+        for in_file in ({}, {col: {"another value"} for col in self.IN_FILE}):
+            g = LiveBook(self.RUNNER, self.EMPTIED)
+            self._heal_runner(g, in_file=in_file)
+            self.assertEqual([g.book[c] for c in ("description", "publisher", "asin", "categories")],
+                             [None, None, None, []])
+
+    def test_a_new_value_is_not_replaced(self):
+        g = LiveBook(self.RUNNER, {**self.EMPTIED, "description": "From Hardcover"})
+        self._heal_runner(g)
+        self.assertEqual(g.book["description"], "From Hardcover")
+
+    def test_a_refresh_of_the_same_entry_keeps_them_too(self):
+        g = LiveBook(self.RUNNER, {**self.EMPTIED, "cover_updated_on": "b"})
+        self._run(g, heal.heal_refresh, title="The Runner")
+        self.assertEqual(g.book["description"], self.RUNNER["description"])
+
+    def test_a_failed_put_back_fails_the_heal_and_restores_the_book(self):
+        g = LiveBook(self.RUNNER, self.EMPTIED)
+        put, calls = g.put_metadata, []
+
+        def fail_once(*args, **kw):
+            calls.append(args)
+            if len(calls) == 1:
+                raise RuntimeError("server error 500")
+            put(*args, **kw)
+
+        g.put_metadata = fail_once
+        with self.assertRaisesRegex(RuntimeError, "server error 500"):
+            self._heal_runner(g)
+        for col, value in self.RUNNER.items():
+            self.assertEqual(g.book[col], value, col)
+        self.assertFalse(self.store.recent(1)[0]["ok"])
+
+    def test_revert_restores_every_value(self):
+        g = LiveBook(self.RUNNER, self.EMPTIED)
+        self._heal_runner(g, in_file={})
+        a, b, c = self._patched(g)
+        with a, b, c:
+            heal.revert_run(g, self.store, "run-t", dry_run=False)
+        for col, value in self.RUNNER.items():
+            self.assertEqual(g.book[col], value, col)
 
 
 if __name__ == "__main__":
