@@ -324,8 +324,7 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
         store.series_verdict_prune()  # drop expired rows (incl. orphans of deleted books)
     # Books the audit cannot fix. A full apply run lists each one only until it is reported,
     # and again when its metadata changes. A dry run or one with --limit lists all it found.
-    manual_recs = list(cats.get("manual", []))
-    manual_recs += [r for r in cats.get("series-name-variant", []) if r["fix"] is None]
+    manual_recs = [r for r in cats.get("series-name-variant", []) if r["fix"] is None]
     manual = [{"book_id": r["book"]["book_id"], "title": r["book"]["title"],
                "series_name": r["book"]["series_name"], "series_number": r["book"]["series_number"],
                "reason": r["reason"], "rename_to": _rename_target(r["book"])} for r in manual_recs]
@@ -338,12 +337,11 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
             "cached": cached_hits, "manual": manual, "apply": apply}
 
 
-_ORDER = ["manual", "stale-refresh", "number-mismatch", "number-missing",
+_ORDER = ["stale-refresh", "number-mismatch", "number-missing",
           "series-name-missing", "series-name-variant",
           "series-mismatch", "series-unconfirmed", "dup-overlap", "no-position", "no-series", "no-hcid", "alt-series",
           "error", "number-ok"]
-_LABEL = {"manual": "Unfixable — needs a manual fix / re-download",
-          "stale-refresh": "Stale locked title (refreshable)",
+_LABEL = {"stale-refresh": "Stale locked title (refreshable)",
           "series-unconfirmed": "Series not linked on Hardcover (leave)",
           "number-mismatch": "Wrong number (heal-fixable)",
           "number-missing": "Missing number (heal-fixable)",
