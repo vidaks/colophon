@@ -1,43 +1,28 @@
-"""Whole-library series numbering and grouping audit.
+"""Audit of series names and volume numbers against Hardcover.
 
-Compares each owned book's series name and volume number against Hardcover's
-series and position data. An incorrect series number or missing name usually
-reflects a mismatched edition or unlinked series membership. Colophon can update
-these records by writing the canonical ISBN and provider IDs, locking the record,
-and triggering a metadata refresh.
-
-Runs as part of `maintain` or standalone via `series-audit` (read-only unless `--apply`).
-With `--apply`, it corrects unambiguous number mismatches, missing numbers, and
-unlinked series names.
+Runs in `maintain` or through `series-audit`, and writes only with `--apply`.
 
 Categories:
-  number-mismatch     : series matches, local number differs from Hardcover position -> fix
-  number-missing      : series matches, local number missing, Hardcover has position  -> fix
-  series-name-missing : missing series name locally, Hardcover assigns a series       -> fix
-  series-name-variant : series name differs slightly, but title matches               -> fix
-  series-mismatch     : series name and title differ from provider                    -> resolver
-  dup-overlap         : provider ID shared with another owned book                    -> duplicate
-  no-position         : provider record specifies no position                         -> leave
-  no-series           : standalone title not in any series                            -> leave
-  no-hcid             : in a series locally but lacks provider ID                     -> leave
-  series-unconfirmed  : in a series locally, Hardcover links the book to none         -> leave
-  stale-refresh       : locked identity and series agree, title does not              -> refresh
-  number-ok           : local series number matches provider position
+  number-mismatch     : number differs from the Hardcover position               -> fix
+  number-missing      : no number, Hardcover has a position                      -> fix
+  series-name-missing : no series name, Hardcover has a series                   -> fix
+  series-name-variant : series name differs, title matches                       -> fix
+  stale-refresh       : locked identity and series agree, title does not         -> refresh
+  series-mismatch     : title does not match the Hardcover book                  -> resolver
+  dup-overlap         : Hardcover ID shared with another owned book              -> duplicate
+  alt-series          : locked series name that differs from the featured series -> leave
+  series-unconfirmed  : has a series, Hardcover links the book to none           -> leave
+  no-position         : Hardcover has no position                                -> leave
+  no-series           : in no series                                             -> leave
+  no-hcid             : has a series but no Hardcover ID                         -> leave
+  number-ok           : number matches
+  error               : lookup failed
 
-The `series-name-missing` path (Symptom 1 — owned books that fall out of their
-series because grimmory never derived a `series_name`) heals two ways. When the
-book sits on a *non-canonical* 13-char edition (current ISBN != Hardcover's
-canonical), the ISBN-swap heal runs: set the canonical ISBN + hcid, lock, refresh,
-and grimmory repopulates BOTH series_name and series_number. When there is no
-canonical ISBN to swap to, or the book is already on it, a plain `REPLACE_MISSING`
-refresh of the existing identity runs instead — grimmory re-derives the series
-from the edition it already has (verified: a book whose ISBN matches a Hardcover
-record with a `featured_book_series` re-derives the name on refresh), with no
-ISBN swap and no field clobbering (REPLACE_MISSING fills only empty fields).
-Standalones (no Hardcover series) fall into `no-series` and are never refreshed.
-Broken-ISBN books are left to the backfill phase. A *disagreeing* name
-(series-mismatch) is still deferred to the resolver: the disagreement is itself
-evidence the hcid may be wrong, so it needs adjudication before a lock.
+A fix writes the series fields, or sets the canonical ISBN and refreshes. A book without a
+series name that is on the canonical ISBN, or has none to change to, gets a REPLACE_MISSING
+refresh, which makes the server derive the series again and fills only empty fields. A title
+that disagrees can mean a wrong Hardcover ID, so such a book goes to the resolver before
+anything is locked.
 """
 import os
 import random
@@ -46,26 +31,21 @@ import time
 from collections import defaultdict
 
 from . import audit, grimmory, hardcover, matcher
-from .heal import WrongWorkError, assert_preconditions, heal_book, heal_refresh, heal_series
+from .heal import (WrongWorkError, assert_preconditions, heal_book, heal_refresh, heal_series,
+                   refresh_missing)
 
 ABORT_ERRORS = 3
-# Per-run cap on the ungrouped (null series_name) survey. Sized to cover the whole
-# personal-scale library each run (the actual lookup cost scales with the real
-# ungrouped count, not the cap); RAND() below still rotates coverage if a library
-# ever grows past it. A verdict cache for known-standalone books would avoid the
-# nightly re-lookup of the genuine-standalone tail — deferred until it matters.
+# Per-run cap on books without a series name. The survey picks them at random, so a larger
+# library is covered over several runs.
 UNGROUPED_LIMIT = 250
 # Fix markers for non-ISBN-swap repairs.
 REFRESH_MISSING = "refresh-missing"
 REFRESH_ALL = "refresh-all"
 DIRECT_SERIES = "direct-series"
 
-# Verdict cache: settled (non-actionable) verdicts are cached so the sweep stops
-# re-querying Hardcover for unchanged books — which is what lets the schedule run
-# far more often than nightly. The TTL is jittered per entry (expiry in [TTL/2, TTL])
-# so a bulk-populated cache expires as a trickle, never all on one run. Only verdicts
-# with no cross-book dependency are cached (dup-overlap is excluded — it is decided
-# from the shared-hcid count, which a different book can change).
+# Settled verdicts are cached, so an unchanged book costs no Hardcover query. The expiry is
+# spread over [TTL/2, TTL], or a bulk-filled cache would expire in one run. dup-overlap is
+# not cached, because another book can change it.
 SERIES_VERDICT_TTL_DAYS = float(os.environ.get("COLOPHON_SERIES_VERDICT_TTL_DAYS", "14"))
 _CACHEABLE = {"number-ok", "no-series", "no-position", "no-hcid", "alt-series", "series-unconfirmed"}
 
@@ -81,32 +61,29 @@ def _isbn_digits(s):
 
 
 def _fingerprint(b):
-    """The book identity a cached verdict depends on. A change to any part (a heal,
-    a regroup, a manual edit) no longer matches the cached entry, re-opening the book.
-    The cacheable verdicts (number-ok / no-series / no-position / no-hcid) turn only on
-    these fields — none reads the title — so this is a complete invalidation key."""
+    """The fields that put a book on the manual list back in the summary when they change."""
     return "|".join((
         (b["hcid"] or ""), _isbn_digits(b["isbn"]),
         (b["series_name"] or "").strip().lower(), str(b["series_number"] or "").strip()))
 
 
+def _cache_key(b):
+    """Every field `audit_one` judges a book by. A change opens its cached verdict again."""
+    locks = "".join("1" if b.get(k) else "0" for k in ("num_locked", "name_locked", "isbn_locked"))
+    return "|".join((_fingerprint(b), locks, b["series_name"], b["title"]))
+
+
 def _verdict_expiry():
-    """A jittered epoch in [TTL/2, TTL] — TTL is the strict max age, the jitter only
-    pulls expiries earlier so a bulk-cached set never all expires on one run."""
+    """A random expiry time between half and all of the TTL from now."""
     base = SERIES_VERDICT_TTL_DAYS * 86400.0
     return time.time() + base - random.uniform(0.0, base / 2.0)
 
 
 def _resolve_membership(cand):
-    """The (series, position) the audit compares against. grimmory derives a book's
-    series from its FEATURED Hardcover membership, so the audit must compare grimmory's
-    number against the FEATURED position — not the lowest-position membership that
-    book_by_id returns by default. A book in several series has a different position in
-    each (an Expanse novella: featured "The Expanse" #2.7 vs "The Expanse (Chronological)"
-    #0.1), so comparing against the wrong one is a false mismatch that re-heals forever
-    without converging. Using the featured series also keeps a genuine mis-seed/variant
-    (grimmory's name disagrees with the featured series) on the name path, not reclassified
-    into a number-mismatch. Falls back to the default when Hardcover exposes no featured."""
+    """The (series, position) to compare with. The server derives the series from the FEATURED
+    Hardcover membership, so this does too. A book in several series has another position in
+    each, and the wrong one gives a false mismatch that is healed again on every run. Falls
+    back to the lowest position when Hardcover features none."""
     feat = cand.get("featured")
     if feat and feat.get("series"):
         return feat.get("series"), feat.get("position")
@@ -114,10 +91,8 @@ def _resolve_membership(cand):
 
 
 def _matching_membership(cand, series_name):
-    """The Hardcover membership whose series name normalizes to grimmory's series_name,
-    or None. Lets the audit accept a valid ALTERNATE grouping — the user keeping a
-    Human Division episode under "Old Man's War" rather than the featured sub-series —
-    instead of treating that disagreement as a variant to move or a mis-seed to flag."""
+    """The Hardcover membership whose name normalizes to `series_name`, or None. Lets the audit
+    accept a valid series other than the featured one."""
     want = matcher._norm(series_name)
     if not want:
         return None
@@ -139,12 +114,8 @@ def _series_agrees(b, cand):
 
 
 def _rename_target(b):
-    """The exact series name a surfaced (manual) book should be renamed TO, so the digest
-    can give a verbatim 'rename FROM → TO' instruction instead of prose. Mirrors audit_one's
-    two manual branches: a name that only NORMALIZES to a real membership renames to that
-    membership's canonical spelling (the corrupt-form case); an unhealable variant renames
-    to the FEATURED series. Reuses the in-process Hardcover cache (audit._book_by_id), so it
-    adds no query. None if it can't be determined — the caller falls back to the reason."""
+    """The series name a book on the manual list should get, or None if unknown: Hardcover's
+    spelling of the membership it already matches, else the featured series."""
     if not b["hcid"]:
         return None
     cand = audit._book_by_id(b["hcid"])
@@ -268,7 +239,7 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
     books = grimmory.series_books()
     if limit:
         books = books[:limit]
-    # Default cap walks the ungrouped set nightly; a targeted --limit mirrors it.
+    # A targeted --limit also caps the ungrouped survey.
     ug_cap = ungrouped_limit if ungrouped_limit is not None else (limit or UNGROUPED_LIMIT)
     books += grimmory.ungrouped_candidates(ug_cap)
     hcid_counts = defaultdict(int)
@@ -280,21 +251,18 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
     if apply:
         assert_preconditions(g)
     run_id = (store.new_run_id() + "-seriesnum") if (apply and store) else None
-    # Skip the Hardcover lookup for books whose settled verdict is cached, still fresh,
-    # and identity-unchanged (--force bypasses). A currently shared-hcid book is never
-    # cache-skipped: dup-overlap is cross-book and must be re-decided each run.
-    verdict_cache = {} if (force or store is None) else store.series_verdict_map()
+    verdict_cache = {} if store is None else store.series_verdict_map()
     now = time.time()
     cats = defaultdict(list)
     healed, regrouped, errors, cached_hits = 0, 0, 0, 0
     regroup = []       # (rec, book_id) — REPLACE_MISSING batch
     for b in sorted(books, key=lambda x: (x["series_name"], _as_float(x["series_number"]) or 0)):
-        fp = _fingerprint(b)
+        fp = _cache_key(b)
         hit = verdict_cache.get(b["book_id"])
-        # A book that shares its hcid with another (dup-overlap) is cross-book and must
-        # be re-decided every run; no-hcid books aren't counted, so they stay cacheable.
+        # Other books decide whether a shared hcid is a dup-overlap, so it is never taken
+        # from the cache.
         unique_hcid = not b["hcid"] or hcid_counts.get(b["hcid"], 0) <= 1
-        if hit and hit[0] == fp and hit[2] > now and unique_hcid:
+        if hit and not force and hit[0] == fp and hit[2] > now and unique_hcid:
             cats[hit[1]].append({"book": b, "reason": "cached — settled, not re-queried",
                                  "fix": None, "applied": False, "cached": True})
             cached_hits += 1
@@ -336,7 +304,6 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
                     rec["aborted"] = True
                     cats[cat].append(rec)
                     break
-        # Cache a settled, non-actionable verdict; drop any stale entry otherwise.
         if store:
             if settled:
                 store.series_verdict_put(b["book_id"], fp, cat, _verdict_expiry())
@@ -345,8 +312,7 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
         cats[cat].append(rec)
     if apply and regroup:
         try:
-            grimmory.when_free(lambda: g.refresh([bid for _, bid in regroup], refresh_covers=False,
-                                                 replace_mode="REPLACE_MISSING"))
+            refresh_missing(g, store, run_id, [bid for _, bid in regroup])
             for rec, _ in regroup:
                 rec["applied"] = True
             regrouped = len(regroup)
@@ -356,11 +322,9 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
             errors += 1
     if store:
         store.series_verdict_prune()  # drop expired rows (incl. orphans of deleted books)
-    # The identified books the audit can't fix — a corrupt series name or an unhealable
-    # variant (delete / re-download candidates). On a full apply run, track them so each
-    # is surfaced only once (until its metadata changes); a dry run just lists them.
-    manual_recs = list(cats.get("manual", []))
-    manual_recs += [r for r in cats.get("series-name-variant", []) if r["fix"] is None]
+    # Books the audit cannot fix. A full apply run lists each one only until it is reported,
+    # and again when its metadata changes. A dry run or one with --limit lists all it found.
+    manual_recs = [r for r in cats.get("series-name-variant", []) if r["fix"] is None]
     manual = [{"book_id": r["book"]["book_id"], "title": r["book"]["title"],
                "series_name": r["book"]["series_name"], "series_number": r["book"]["series_number"],
                "reason": r["reason"], "rename_to": _rename_target(r["book"])} for r in manual_recs]
@@ -373,12 +337,11 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
             "cached": cached_hits, "manual": manual, "apply": apply}
 
 
-_ORDER = ["manual", "stale-refresh", "number-mismatch", "number-missing",
+_ORDER = ["stale-refresh", "number-mismatch", "number-missing",
           "series-name-missing", "series-name-variant",
           "series-mismatch", "series-unconfirmed", "dup-overlap", "no-position", "no-series", "no-hcid", "alt-series",
           "error", "number-ok"]
-_LABEL = {"manual": "Unfixable — needs a manual fix / re-download",
-          "stale-refresh": "Stale locked title (refreshable)",
+_LABEL = {"stale-refresh": "Stale locked title (refreshable)",
           "series-unconfirmed": "Series not linked on Hardcover (leave)",
           "number-mismatch": "Wrong number (heal-fixable)",
           "number-missing": "Missing number (heal-fixable)",

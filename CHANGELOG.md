@@ -9,6 +9,11 @@ All notable changes to this project are documented in this file. The format is b
 ### Fixed
 - **Hardcover quota:** `maintain` and `resolve` looked up every unlocked book on every run, so an hourly schedule used about 4,700 of the 5,000 calls a day for a library with 196 such books. A book that needs no action is now looked up again only when its title or IDs change, or after 7 to 14 days. `--force` still checks every book.
 - **Busy server:** The server runs one metadata refresh at a time and refuses another with a 409. Colophon recorded that as a failed heal. It now waits up to five minutes for the running refresh and then starts its own.
+- **Corrupt EPUB:** `verify` ended in a traceback on a file with an unreadable page. The file now gets the verdict `unverifiable`.
+- **Files left after a delete:** When the server removes a book's record but cannot delete its file, `dedup` now logs the book as deleted with the file left on disk, and the `maintain` summary names the error.
+- **Outdated series verdicts:** `series-audit` checks a book again when its title, a lock or the spelling of its series name changes. `maintain --force` now covers the series audit.
+- **Mail and push together:** `maintain --email --notify` mails every run and also pushes a noteworthy one. A failed push no longer stops the mail.
+- **Revert:** The refresh that fills in a missing series name is now in the changelog, so `revert` can undo it. `revert --apply` exits 1 when a book could not be restored.
 
 ## [0.4.1] — 2026-12-25
 

@@ -19,7 +19,7 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: Utilities",
 ]
-dependencies = []  # standard library only: no third-party runtime dependencies
+dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/vidaks/colophon"
@@ -36,5 +36,5 @@ target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-# Build gate = critical errors only (syntax + undefined names). Contributors may expand.
+# Critical errors only: syntax and undefined names.
 select = ["E9", "F63", "F7", "F82"]

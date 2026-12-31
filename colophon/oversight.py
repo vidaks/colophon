@@ -1,15 +1,9 @@
-"""Weekly changelog oversight and health reporting (local only, no external API calls).
+"""Health check of the changelog. Local only, no external API calls.
 
-Analyzes the metadata change history over a specified time window to evaluate health.
-Rather than querying external APIs, it inspects local changelog entries to detect
-issues and surfaces warnings for manual review. Email alerts are dispatched only when
-warnings or errors are detected.
-
-Health signals evaluated from the changelog:
-  oscillation   repeated updates to the same book across multiple runs  -> DRIFT
-  error rate    sustained failure rate exceeding the threshold          -> DRIFT
-  any errors    isolated failures below the drift threshold             -> REVIEW
-  volume        total writes in the period (informational only)
+  active oscillation   a book healed in several runs, the last within a day   -> DRIFT
+  error rate           failures at or above the threshold, with enough volume -> DRIFT
+  settled oscillation  healed in several runs, but quiet for a day            -> REVIEW
+  any errors           failures below the threshold                           -> REVIEW
 """
 import os
 import smtplib
@@ -18,19 +12,17 @@ from collections import defaultdict
 from email.message import EmailMessage
 
 WINDOW_DAYS = 7
-WRITE_ACTIONS = ("heal", "heal-refresh", "heal-series", "backfill-heal")   # real metadata writes (vs flags/skips)
+# real metadata writes (vs flags/skips)
+WRITE_ACTIONS = ("heal", "heal-refresh", "heal-series", "refresh-missing", "backfill-heal")
 ERR_RATE_DRIFT = 0.34                        # sustained failure fraction → DRIFT
 ERR_MIN_VOL = 5                              # min volume for error-rate to mean anything
-# Oscillation is only active drift while it is still happening. A book still
-# oscillating re-heals on roughly every sweep (hourly here), so once its most recent
-# heal is older than this it has stopped — it churned earlier in the window but has
-# since converged. Such a book is a resolved heads-up, not actionable drift.
+# A book that still oscillates is healed again on almost every run. When its last heal is older
+# than this, it has converged and is not drift. This assumes several runs a day.
 SETTLED_AFTER_DAYS = 1.0
 
 
 def _ts(epoch):
-    """Local ISO-8601 string matching the changelog's `ts` column, so the same lexical
-    comparison used for the window cutoff also orders the settled cutoff."""
+    """Local time in the format of the changelog's `ts` column, so that strings compare."""
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(epoch))
 
 
@@ -66,8 +58,6 @@ def review(store, days=WINDOW_DAYS, now=None):
                 last_heal[r["book_id"]] = ts
     total = writes + errors
     oscillating = {b: sorted(rs) for b, rs in writes_by_book.items() if len(rs) > 1}
-    # Split oscillation by the most recent heal: a book quiet past the settled cutoff
-    # oscillated earlier but has since converged — surfaced as resolved, not drift.
     active = {b: rs for b, rs in oscillating.items()
               if last_heal.get(b, "") >= settled_cutoff}
     settled = {b: rs for b, rs in oscillating.items() if b not in active}
@@ -145,8 +135,7 @@ def _smtp():
 
 
 def send_email(subject, body):
-    """Send via the host SMTP relay (Gmail submission 587/STARTTLS). Creds come from
-    the env file (vault-populated) — never inlined. Returns (ok, detail)."""
+    """Send through the SMTP_* server with STARTTLS. Returns (ok, detail)."""
     c = _smtp()
     if not c:
         return False, "no SMTP env (SMTP_HOST/SMTP_PASSWORD unset)"

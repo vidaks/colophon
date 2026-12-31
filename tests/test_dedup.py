@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from colophon import dedup
+from colophon import dedup, maintain
+from colophon.grimmory import Grimmory, GrimmoryError
 from colophon.store import Store
 
 
@@ -122,9 +123,8 @@ class FindRedundantFiles(unittest.TestCase):
         primary_map = {680: 675, 526: 526, 900: 901}
         groups = dedup.find_redundant_files(rows, primary_map.get)
         by_book = {g["book_id"]: [f["file_id"] for f in g["redundant_files"]] for g in groups}
-        # 680: non-primary epub is smaller than primary (1195 <= 2203) -> redundant
-        # 526: non-primary epub is LARGER than primary (1187 > 1078) -> kept!
-        # 900: non-primary mobi has lower format rank than primary epub -> redundant even if larger
+        # 526 is kept: its second epub is larger than the primary. In 900 the lower format
+        # rank makes the mobi redundant, whatever its size.
         self.assertEqual(by_book, {680: [680], 900: [902]})
 
 
@@ -158,6 +158,38 @@ class RunDedup(unittest.TestCase):
         rows = store.recent(5)
         self.assertEqual(rows[0]["action"], "dedup-delete")
         self.assertEqual(rows[0]["book_id"], 2)
+
+    def test_deleted_record_with_a_file_left_on_disk_is_logged_and_reported(self):
+        inv = [_item(1, kb=900), _item(2, kb=400), _item(3, kb=300)]
+        store = Store(path=os.path.join(tempfile.mkdtemp(), "t.db"))
+        g = Grimmory()
+        g.preconditions = lambda: (True, {})
+        for body, left in (('{"deleted":[2,3],"failedFileDeletions":[3,3]}', {3}), ("", {2, 3})):
+            g._call = lambda *a, **kw: (207, body)
+            with mock.patch.object(dedup.grimmory, "dedup_inventory", return_value=inv), \
+                 mock.patch.object(dedup.grimmory, "multifile_books", return_value=[]), \
+                 mock.patch.object(dedup.grimmory, "snapshot", return_value={"title": "Dune"}), \
+                 mock.patch.dict(os.environ, {"COLOPHON_ALLOW_DELETE": "1"}):
+                res = dedup.run(g=g, store=store, apply=True)
+            self.assertEqual([d["book_id"] for d in res["deleted"]], [2, 3])
+            self.assertEqual(len(res["errors"]), 1)
+            self.assertIn(str(sorted(left)), res["errors"][0])
+            rows = {r["book_id"]: r for r in store.recent(2)}
+            self.assertTrue(all(r["ok"] for r in rows.values()))
+            self.assertEqual({b for b, r in rows.items() if r["error"]}, left)
+
+    def test_maintain_summary_names_the_error(self):
+        out = maintain.render_summary({
+            "ts": "t", "apply": True, "ok": False, "aborted": False, "backfill": None, "resolve": None,
+            "dedup": {"total": 2, "groups": [], "deleted": [], "protected": 0, "errors": ["keep=1: boom"]}})
+        self.assertIn("  ! keep=1: boom", out)
+
+    def test_refused_delete_is_an_error(self):
+        g = Grimmory()
+        g._call = lambda *a, **kw: (500, "boom")
+        with mock.patch.dict(os.environ, {"COLOPHON_ALLOW_DELETE": "1"}):
+            with self.assertRaises(GrimmoryError):
+                g.delete_books([2])
 
     def test_apply_deletes_redundant_secondary_file_and_logs(self):
         store = Store(path=os.path.join(tempfile.mkdtemp(), "t.db"))

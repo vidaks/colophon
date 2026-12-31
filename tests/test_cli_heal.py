@@ -1,5 +1,4 @@
-"""The heal command's arguments: an ISBN, a Hardcover ID, or both. No network, no writes.
-Run: python -m unittest -v tests.test_cli_heal"""
+"""The heal command's arguments and the exit code of revert. No network, no writes."""
 import contextlib
 import io
 import os
@@ -74,6 +73,17 @@ class HealArguments(unittest.TestCase):
             self.assertEqual(self._heal("--hcid", "1", "--apply", **lookup), 1)
             self.assertIn(message, self.err.getvalue())
             self.heal.assert_not_called()
+
+
+class RevertExitCode(unittest.TestCase):
+    def test_a_book_that_was_not_restored_fails_the_command(self):
+        for ok, code in ((True, 0), (False, 1)):
+            results = [{"book_id": 1, "ok": True}, {"book_id": 2, "ok": ok, "error": "boom"}]
+            with mock.patch.object(cli, "Grimmory"), mock.patch.object(cli, "Store"), \
+                 mock.patch.object(cli, "assert_preconditions"), \
+                 mock.patch.object(cli, "revert_run", return_value=("run-t-revert", results)), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["revert", "run-t", "--apply"]), code)
 
 
 if __name__ == "__main__":

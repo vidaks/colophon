@@ -1,7 +1,6 @@
-"""Backfill: identify books with missing or broken ISBNs, propose fixes, and apply updates.
+"""Find books with a Hardcover ID but a missing or broken ISBN, and heal them.
 
-Books with locked fields are excluded from the survey. Includes rate limiting and
-aborts automatically if repeated errors occur during a run.
+Books with a locked ISBN are left out. The run stops when most heals fail.
 """
 from collections import Counter
 
@@ -14,8 +13,7 @@ MAX_PER_RUN = 50
 ABORT_MIN_ATTEMPTS = 4
 ABORT_ERROR_RATE = 0.5
 
-# The survey SQL lives in grimmory (the server seam); this alias is the module's
-# patch point for tests.
+# Tests patch this name.
 survey = grimmory.survey_broken_isbn
 
 
@@ -33,9 +31,7 @@ def run(g, store, limit=20, apply=False):
         p["book_id"] = bid
         proposals.append(p)
         action = p["action"]
-        # error=None on ok rows: the reason already travels in the proposal
-        # (target_json); stuffing it into the error column made `log` print
-        # healthy surveys as errors.
+        # `log` prints the error column as an error, and target_json already has the reason.
         if action != "heal":
             store.record(run_id, bid, f"backfill-{action}", not apply, True, None, snap, None, p)
             continue

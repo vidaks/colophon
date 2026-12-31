@@ -1,11 +1,4 @@
-"""Command-line interface for Colophon. Dry-run by default; --apply writes changes.
-
-    python3 -m colophon.cli precheck
-    python3 -m colophon.cli heal 592 --isbn 9780385263481 --hcid 427460 --slug hyperion [--apply]
-    python3 -m colophon.cli heal 896 --hcid 2551790 [--apply]
-    python3 -m colophon.cli log [-n 20]
-    python3 -m colophon.cli revert <run_id> [--apply]
-"""
+"""Command-line interface for Colophon. Dry-run by default; --apply writes changes."""
 import argparse
 import json
 import sys
@@ -30,9 +23,7 @@ def _fmt(snap, keys=("title", "series_name", "series_number", "isbn_13",
 
 
 def _reports_dir():
-    """Directory reports are written to (created if missing). COLOPHON_REPORTS
-    overrides; the default sits next to the changelog (checkout root, or XDG state
-    for a packaged install)."""
+    """The directory for reports, created if missing."""
     from .store import state_dir
     d = os.environ.get("COLOPHON_REPORTS") or os.path.join(state_dir(), "reports")
     os.makedirs(d, exist_ok=True)
@@ -118,7 +109,7 @@ def cmd_revert(args, g, store):
     for r in results:
         print(f"  book {r['book_id']}: {'ok' if r.get('ok') else 'FAIL ' + str(r.get('error'))}"
               + (" (dry)" if r.get("dry_run") else ""))
-    return 0
+    return 0 if all(r["ok"] for r in results) else 1
 
 
 def cmd_backfill(args, g, store):
@@ -151,9 +142,7 @@ def cmd_backfill(args, g, store):
 
 
 def cmd_enrich(args, g, store):
-    """Trigger initial metadata lookups for newly imported books without provider
-    IDs. Books that fail to match after repeated attempts are marked stuck and
-    reported for manual review. Dry-run unless --apply."""
+    """Request a first lookup for books without a provider ID and list the stuck ones."""
     from . import enrich as E
     stuck_after = args.stuck_after if args.stuck_after is not None else E.STUCK_AFTER
     res = E.run_enrich(g, store, apply=args.apply, stuck_after=stuck_after)
@@ -264,10 +253,8 @@ def cmd_oversight(args, g, store):
 
 
 def cmd_maintain(args, g, store):
-    """Run the nightly sweep (backfill + resolve) and report. With --email, always
-    send the summary (a daily heartbeat) — even on an aborted run. Exits non-zero
-    when a phase failed so the systemd unit fails + the next timer fire retries; an
-    SMTP failure does NOT change the exit code (the heal work still happened)."""
+    """Run every phase and report. Exits non-zero when a phase failed, so a systemd unit
+    fails; a failed mail or push does not change the exit code."""
     from . import maintain as M
     res = body = None
     try:
@@ -280,24 +267,22 @@ def cmd_maintain(args, g, store):
         print(body)
         print(f"(report written to {path})")
     finally:
-        # --notify pushes a summary only on a NOTEWORTHY run (so a frequent, e.g.
-        # hourly, schedule stays quiet on a clean no-op) via COLOPHON_NOTIFY_CMD.
-        # --email always sends the SMTP heartbeat (the legacy nightly behaviour).
         do_notify = args.notify and M.is_noteworthy(res)
         if do_notify or args.email:
             subject = M.subject(res) if res else "Colophon maintain [CRASH] — see host journal"
             body = body or ("Colophon maintain crashed before producing a summary.\n"
                             "Check `journalctl -u colophon.service` on the host.\n")
+            pushed = mailed = False
             if do_notify:
-                ok, detail = M.push(subject, body)
+                pushed, detail = M.push(subject, body)
                 print(f"notify: {detail}")
-            else:
+            if args.email:
                 from . import oversight
-                ok, detail = oversight.send_email(subject, body)
+                mailed, detail = oversight.send_email(subject, body)
                 print(f"email: {detail}")
-            # Surface each stuck book exactly once — only after it has actually been
-            # delivered, and only on a real (apply) run so dry-run testing doesn't
-            # consume the one-shot report. Silence thereafter = the human keeps it.
+            ok = pushed or mailed
+            # Each stuck book is listed once, so mark it only after delivery, and never on
+            # a dry run.
             if ok and args.apply and res and res.get("stuck"):
                 store.enrich_mark_reported([s["book_id"] for s in res["stuck"]])
             if ok and args.apply and res and res.get("manual"):
@@ -306,8 +291,8 @@ def cmd_maintain(args, g, store):
 
 
 def cmd_verify(args, g, store):
-    """Verify whether the book file at <file> matches the requested work.
-    Prints a JSON verdict (match/mismatch/unverifiable) and exits 0/3/4."""
+    """Print a JSON verdict on whether <file> is the requested work. Exits 0 for match,
+    3 for mismatch and 4 for unverifiable."""
     requested = {}
     if args.hcid:
         requested["hcid"] = args.hcid
@@ -407,7 +392,8 @@ def main(argv=None):
     ov.add_argument("--email", action="store_true", help="send email notification if warnings or errors are found")
     mt = sub.add_parser(
         "maintain",
-        help="run backfill, resolve, and series audits in one pass (dry-run unless --apply)",
+        help="run backfill, resolve, dedup, series-audit and upcoming (dry-run unless --apply). "
+             "With --apply, dedup also needs COLOPHON_ALLOW_DELETE=1 and COLOPHON_MAINTAIN_DEDUP=1",
     )
     mt.add_argument("--limit", type=int, default=20, help="maximum books to survey during backfill")
     mt.add_argument(
@@ -418,11 +404,11 @@ def main(argv=None):
     )
     mt.add_argument("--apply", action="store_true", help="write changes to the server")
     mt.add_argument("--force", action="store_true", help="retry unresolvable books and look up unchanged books again")
-    mt.add_argument("--email", action="store_true", help="send daily summary report via email")
+    mt.add_argument("--email", action="store_true", help="email the summary of every run")
     mt.add_argument(
         "--notify",
         action="store_true",
-        help="send summary via COLOPHON_NOTIFY_CMD only when changes or errors occur",
+        help="push the summary via COLOPHON_NOTIFY_CMD only when a phase fails or a book needs manual review",
     )
     ve = sub.add_parser(
         "verify",
@@ -436,9 +422,8 @@ def main(argv=None):
     if args.cmd == "heal" and args.isbn is None and args.hcid is None:
         h.error("give --isbn, --hcid or both")
 
-    # One registry: (handler, what it needs). Build only what the command needs —
-    # `verify` runs in the acquisition gate's context and `audit` reads the server DB
-    # directly; neither may create a stray changelog file just by being dispatched.
+    # (handler, what it needs). `verify` runs in the acquisition gate and `audit` only reads,
+    # so neither may create a changelog file.
     fn, needs = {
         "precheck": (cmd_precheck, "g"), "heal": (cmd_heal, "gs"),
         "log": (cmd_log, "s"), "revert": (cmd_revert, "gs"),

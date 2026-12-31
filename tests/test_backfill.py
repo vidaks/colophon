@@ -1,5 +1,4 @@
-"""backfill run-loop — circuit breaker + changelog discipline. No network.
-Run: python -m unittest -v tests.test_backfill"""
+"""backfill run-loop — circuit breaker + changelog discipline. No network."""
 import os
 import tempfile
 import unittest

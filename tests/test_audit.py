@@ -1,4 +1,4 @@
-"""Audit verdict cache: SQLite only, no network. Run: python -m unittest -v"""
+"""Audit verdict cache: SQLite only, no network."""
 import os
 import tempfile
 import unittest

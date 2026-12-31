@@ -1,8 +1,5 @@
-"""Enrich memory + digest — pure / SQLite only, no network. Run: python -m unittest -v
-
-Covers the loop-killer: a bare (no-hcid) import that never matches must be counted,
-marked stuck after N failed sweeps, dropped from the sweep, and surfaced exactly
-once. No live grimmory — `unseeded_ids` is stubbed and `g` is a fake.
+"""An import that never matches is counted, marked stuck after N sweeps, dropped from the
+sweep and reported once. SQLite only, no network.
 """
 import os
 import tempfile

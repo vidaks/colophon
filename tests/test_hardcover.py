@@ -1,5 +1,4 @@
-"""ISBN selection from a Hardcover book's editions. Network-free.
-Run: python -m unittest -v tests.test_hardcover"""
+"""ISBN selection from a Hardcover book's editions. Network-free."""
 import os
 import unittest
 from unittest import mock

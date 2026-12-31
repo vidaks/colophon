@@ -1,7 +1,6 @@
-"""REST client and database snapshot utilities for Booklore-family servers (grimmory/Edda).
+"""REST client and database reads for Booklore-family servers (grimmory/Edda).
 
-All writes, refreshes, and setting changes execute through the server REST API.
-Fast read-only library surveys and state snapshots query the database container
+All writes go through the REST API. Surveys and snapshots read the database container
 directly.
 """
 import json
@@ -11,24 +10,17 @@ import time
 import urllib.error
 import urllib.request
 
-# All configurable via environment (see .env.example). Defaults are generic so the
-# repo carries no deployment-specific identity.
 GRIMMORY_URL = os.environ.get("GRIMMORY_URL", "http://localhost:6060/api/v1")
 ADMIN_USER = os.environ.get("COLOPHON_ADMIN_USER", "admin")
 ADMIN_GROUP = os.environ.get("COLOPHON_ADMIN_GROUP", "admin")
-# Shared secret sent in X-Edda-Proxy-Auth for proxy verification. When set,
-# the server requires this secret to authorize Remote-User token generation.
-# Unset = omit the header (for servers that do not require proxy secrets).
+# Sent as X-Edda-Proxy-Auth. A server that has a proxy secret refuses to mint a Remote-User
+# token without it. Unset: the header is left out.
 PROXY_AUTH_SECRET = os.environ.get("COLOPHON_PROXY_AUTH_SECRET", "")
 DB_CONTAINER = os.environ.get("COLOPHON_DB_CONTAINER", "grimmory-db")
 DB_NAME = os.environ.get("COLOPHON_DB_NAME", "grimmory")
-# Host path the grimmory library mounts from (e.g. /mnt/media/.../library). Set this
-# to enable EPUB inspection in resolve; book_file paths are relative to it. Unset =
-# the feature stays off (the resolver simply never inspects files).
+# Host path of the library, which book_file paths are relative to. Unset: no EPUB inspection.
 BOOKS_ROOT = os.environ.get("COLOPHON_BOOKS_ROOT")
-# Public base URL of the grimmory UI (e.g. https://books.example.com). Set this to
-# put a deep-link to each book's page in the daily digest's manual-review list.
-# Unset = the digest lists the books without links. The UI route is /book/<id>.
+# Public base URL of the server UI, for links in the summary. Unset: no links.
 BOOKSTORE_URL = os.environ.get("COLOPHON_BOOKSTORE_URL")
 
 
@@ -74,8 +66,7 @@ class Grimmory:
             with urllib.request.urlopen(req, timeout=30) as r:
                 self._token = json.load(r).get("accessToken")
         except (urllib.error.HTTPError, urllib.error.URLError) as e:
-            # A bad proxy-auth secret or unreachable server surfaces here; make it a
-            # clean GrimmoryError (the CLI handler catches that, not raw urllib errors).
+            # The CLI handles GrimmoryError, not raw urllib errors.
             raise GrimmoryError(f"token mint failed at {self.base}/auth/remote: {e}")
         if not self._token:
             raise GrimmoryError("failed to mint admin token (Remote-User auth)")
@@ -92,7 +83,7 @@ class Grimmory:
                 return r.status, r.read().decode()
         except urllib.error.HTTPError as e:
             if e.code == 401 and not _retried:
-                # Token expired mid-run (minted once per process) — re-mint once.
+                # The token can expire during a run.
                 self._token = None
                 return self._call(method, path, body, _retried=True)
             return e.code, e.read().decode()
@@ -104,8 +95,7 @@ class Grimmory:
         return json.loads(body)
 
     def preconditions(self):
-        """The two settings that guarantee the matcher never touches book files.
-        Returns (ok: bool, details: dict)."""
+        """(ok, details) for the two settings that keep the server from changing book files."""
         mp = self.settings().get("metadataPersistenceSettings") or {}
         move = mp.get("moveFilesToLibraryPattern", True)
         save = (mp.get("saveToOriginalFile") or {}).get("anyFormatEnabled", True)
@@ -113,9 +103,8 @@ class Grimmory:
         return (move is False and save is False), details
 
     def put_metadata(self, book_id, metadata, replace_mode="REPLACE_WHEN_PROVIDED", clear_flags=None):
-        """Low-level metadata PUT. REPLACE_WHEN_PROVIDED updates only provided fields
-        plus clearFlags so omitted fields, authors, categories, moods, and tags are
-        preserved. clearFlags:{} is required — a null clearFlags NPEs server-side."""
+        """Write metadata. REPLACE_WHEN_PROVIDED keeps every field that neither `metadata` nor
+        `clear_flags` names. The server fails on a null clearFlags, so {} is sent."""
         st, resp = self._call(
             "PUT", f"/books/{int(book_id)}/metadata?replaceMode={replace_mode}&mergeCategories=false",
             {"metadata": metadata, "clearFlags": clear_flags or {}},
@@ -125,7 +114,7 @@ class Grimmory:
         return resp
 
     def put_identity(self, book_id, isbn=None, hcid=None, slug=None, clear=()):
-        """Set + LOCK the identity fields (the proven heal write).
+        """Set and LOCK the identity fields.
 
         An hcid without an ISBN identifies a work that has none, so the stored ISBNs
         are cleared and locked empty. `clear` names further fields to empty."""
@@ -160,7 +149,7 @@ class Grimmory:
         return self.put_metadata(book_id, meta)
 
     def refresh(self, book_ids, refresh_covers=True, replace_mode="REPLACE_ALL", provider=None):
-        """Trigger a Hardcover-first refresh; grimmory fills from the (locked) ISBN.
+        """Start a refresh with the server's default options, apart from those given here.
         With `provider`, no other metadata provider is asked."""
         ro = dict(self.settings().get("defaultMetadataRefreshOptions") or {})
         ro["replaceMode"] = replace_mode
@@ -180,24 +169,28 @@ class Grimmory:
         return resp
 
     def delete_books(self, book_ids):
-        """Hard-delete books by id: DELETE /api/v1/books?ids=<csv>. `ids` is a
-        @RequestParam Set<Long> — a QUERY parameter, NOT a JSON body (a body 500s;
-        confirmed against a live throwaway record). grimmory removes the record AND
-        its files; the response reports any `failedFileDeletions`, for which the
-        caller's own file unlink is the fallback. Used only by the plan-22 gate —
-        the ONE call that destroys files, so it refuses unless the deployment
-        opts in explicitly via COLOPHON_ALLOW_DELETE=1."""
+        """Delete books AND their files, which cannot be undone. Refused unless
+        COLOPHON_ALLOW_DELETE=1. `ids` is a query parameter: a JSON body gets a 500.
+
+        Returns the IDs of the books whose record is gone but whose file the server could not
+        delete (answer 207)."""
         if os.environ.get("COLOPHON_ALLOW_DELETE") != "1":
             raise GrimmoryError(
                 "delete_books refused — removes records AND files; "
                 "set COLOPHON_ALLOW_DELETE=1 to enable (the acquisition gate does)")
         ids = [int(b) for b in book_ids]
         if not ids:
-            return None
+            return []
         st, resp = self._call("DELETE", "/books?ids=" + ",".join(str(i) for i in ids), None)
+        if st == 207:
+            try:
+                failed = {int(i) for i in json.loads(resp)["failedFileDeletions"]}
+            except (KeyError, TypeError, ValueError):
+                failed = set()
+            return sorted(failed) or ids
         if st not in (200, 204):
             raise GrimmoryError(f"DELETE /books?ids={ids} returned {st}: {resp[:200]}")
-        return resp
+        return []
 
     def get_book(self, book_id):
         """Fetch one book record from the server REST API."""
@@ -229,7 +222,7 @@ SNAPSHOT_COLS = [
 
 
 def _db(sql, raw=False):
-    # root (the deployed timer) calls podman directly; the dev user needs sudo.
+    # root calls podman directly; any other user needs sudo.
     podman = ["podman"] if os.geteuid() == 0 else ["sudo", "podman"]
     # Batch output escapes backslashes, which corrupts a JSON value's \". Raw output
     # keeps it, but only suits single-value reads: a newline in a value splits the row.
@@ -244,13 +237,11 @@ def _db(sql, raw=False):
 
 
 def book_ids_by_filename(file_name):
-    """book_id(s) whose `book_file.file_name` matches — read-only. Lets the
-    acquisition gate resolve a just-landed grab to its grimmory record(s) before
-    deleting it. The name is passed as a hex literal: filenames come from indexers
-    (attacker-influenced), and quote-escaping alone is bypassable via backslash under
-    MariaDB's default SQL mode — `mariadb -e` would then run the injected statement
-    as root. CAST back to CHAR so the comparison keeps the column's collation
-    (case-insensitive), same matching as the old quoted literal."""
+    """IDs of the books that have a file with this name (case-insensitive).
+
+    File names come from indexers and the query runs as MariaDB root, so the name is passed
+    as a hex literal: a backslash defeats quote escaping in the default SQL mode. The CAST
+    keeps the column's collation."""
     if not file_name:
         return []
     hexname = file_name.encode("utf-8").hex()
@@ -260,17 +251,15 @@ def book_ids_by_filename(file_name):
 
 
 def book_url(book_id):
-    """Deep-link to the book's page in the grimmory UI (Authelia-gated), or None if
-    COLOPHON_BOOKSTORE_URL is unset. The digest links here; deletion happens via the
-    UI's own button — no destructive link is ever put in an email."""
+    """Link to the book's page in the server UI, or None without COLOPHON_BOOKSTORE_URL. Mails
+    carry this link and never one that deletes."""
     if not BOOKSTORE_URL:
         return None
     return f"{BOOKSTORE_URL.rstrip('/')}/book/{int(book_id)}"
 
 
 def briefs(book_ids):
-    """{book_id: {title, isbn, authors}} for the given ids — read-only, for the
-    digest's manual-review list. Empty in, empty out."""
+    """{book_id: {title, isbn, authors}} for the given ids."""
     ids = [int(b) for b in book_ids]
     if not ids:
         return {}
@@ -308,11 +297,7 @@ def snapshot(book_id):
 
 
 def epub_path(book_id):
-    """Host filesystem path of the book's largest EPUB, or None — read-only.
-
-    Requires BOOKS_ROOT (COLOPHON_BOOKS_ROOT): `book_file` stores paths relative to
-    grimmory's in-container library root, so we re-root them on the host. Returns None
-    when BOOKS_ROOT is unset, the book has no EPUB, or no row matches."""
+    """Host path of the book's largest EPUB, or None (always None without COLOPHON_BOOKS_ROOT)."""
     if not BOOKS_ROOT:
         return None
     out = _db(
@@ -328,9 +313,8 @@ def epub_path(book_id):
 
 
 # --- read-only surveys -------------------------------------------------------
-# Every query that knows grimmory's schema lives HERE, so porting to another
-# Booklore-family server really is a matter of reimplementing this one module
-# (the README makes that claim; this keeps it true). Callers get plain dicts.
+# Every query that knows the server's schema lives here, so a port to another server only
+# replaces this module. Callers get plain dicts.
 
 _SURVEY_BROKEN_ISBN = (
     "SELECT book_id FROM book_metadata "
@@ -375,8 +359,7 @@ _UNGROUPED = (
     "AND bm.hardcover_book_id IS NOT NULL AND bm.hardcover_book_id<>'' "
     "AND (bm.series_name IS NULL OR bm.series_name='') "
     "AND bm.isbn_13 IS NOT NULL AND LENGTH(REPLACE(bm.isbn_13,'-',''))=13 "
-    # RAND() so a residual set of stuck/standalone ungrouped books can't permanently
-    # monopolise the per-run cap and starve newly-ungrouped books of a survey slot.
+    # Random order, so books that stay ungrouped cannot use up the per-run cap every time.
     "ORDER BY RAND() LIMIT {limit};"
 )
 
@@ -425,15 +408,13 @@ _MULTIFILE_BOOKS = (
 
 
 def survey_broken_isbn(limit):
-    """book_ids with a Hardcover id but a missing/malformed, UNLOCKED ISBN — the
-    high-confidence backfill candidates. Locked (settled) books never reappear."""
+    """IDs of books with a Hardcover ID and a missing or malformed ISBN that is not locked."""
     out = _db(_SURVEY_BROKEN_ISBN.format(limit=int(limit)))
     return [int(x) for x in out.split()]
 
 
 def unseeded_ids():
-    """book_ids that still lack a Hardcover id (bare watch-imports), excluding
-    soft-deleted ones. Locks are irrelevant — no identity to protect yet."""
+    """IDs of books without a Hardcover ID, soft-deleted ones excluded."""
     return [int(x) for x in _db(_UNSEEDED).split()]
 
 
@@ -464,8 +445,7 @@ def series_books():
 
 
 def ungrouped_candidates(limit):
-    """hcid'd books with a clean 13-char ISBN but no series_name — possible ungrouped
-    series members. Bounded and randomised; healed books drop out next run."""
+    """A random sample of books with a Hardcover ID and a 13-digit ISBN but no series name."""
     if not limit:
         return []
     rows = []
@@ -527,7 +507,8 @@ def signature(snap):
 
 
 def wait_for_change(book_id, before_sig, tries=25, settle=5, interval=3):
-    """Poll until the snapshot signature changes, then let the cover settle."""
+    """Poll until the snapshot signature changes, then let the cover settle. Also returns the
+    snapshot when nothing changed in time, so the caller must check that the refresh landed."""
     after = None
     for _ in range(tries):
         time.sleep(interval)

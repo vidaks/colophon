@@ -1,5 +1,5 @@
 """The stronger model's tool loop, the checks on its answer, and when run_resolve asks it.
-No network, no writes. Run: python -m unittest -v tests.test_identify"""
+No network, no writes."""
 import json
 import os
 import tempfile

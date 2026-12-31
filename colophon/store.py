@@ -1,8 +1,4 @@
-"""SQLite storage for change logging, rollback recovery, and application state.
-
-Records every metadata update with before-and-after snapshots, target identities,
-and run IDs to enable inspection and batch rollbacks.
-"""
+"""SQLite storage for the changelog that `revert` reads, and for what later runs need to know."""
 import json
 import os
 import sqlite3
@@ -10,21 +6,18 @@ import time
 from contextlib import contextmanager
 
 def _checkout_root():
-    """The repo root when running from a checkout, else None. A pip/pipx install
-    doesn't ship pyproject.toml next to the package — that's the discriminator."""
+    """The repo root when running from a checkout, else None. Only a checkout has
+    pyproject.toml next to the package."""
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
     return root if os.path.exists(os.path.join(root, "pyproject.toml")) else None
 
 
 def state_dir():
-    """Where local state lands without an explicit override: the checkout root when
-    run in place (the historical location), else XDG state (~/.local/state/colophon)
-    — never inside site-packages, which a pipx venv makes read-only-ish and hides.
+    """Default place for local state: the checkout root, or XDG state (~/.local/state/colophon)
+    for an installed package.
 
-    Compat: an install that already has a colophon.db at the old package-parent
-    location keeps using it — the changelog is the only recovery mechanism, and a
-    path change on upgrade must not silently orphan it. Only FRESH installs land
-    in XDG state."""
+    An install that already has a colophon.db next to the package keeps using it: the changelog
+    is the only way to revert, and an upgrade must not orphan it."""
     root = _checkout_root()
     if root:
         return root
@@ -35,7 +28,6 @@ def state_dir():
     return os.path.join(base, "colophon")
 
 
-# COLOPHON_DB overrides (e.g. a persistent path for a deployed service).
 DB_PATH = os.environ.get("COLOPHON_DB") or os.path.join(state_dir(), "colophon.db")
 
 
@@ -59,12 +51,8 @@ class Store:
                     target_json TEXT
                 )"""
             )
-            # Mis-seeds the resolver could not place (no match, or a match below the
-            # auto-apply threshold). Keyed by book; `fingerprint` is the normalized
-            # title+author the resolve query was built from — if the book's title or
-            # author later changes, the fingerprint no longer matches and the book is
-            # re-queried. This is what stops the nightly sweep re-asking Hardcover +
-            # Haiku about the same unresolvable books every run.
+            # Books the resolver could not place. `fingerprint` is the normalized title and
+            # author; when it changes, the book is looked up again.
             c.execute(
                 """CREATE TABLE IF NOT EXISTS resolve_skip(
                     book_id INTEGER PRIMARY KEY,
@@ -97,13 +85,9 @@ class Store:
                     output_tokens INTEGER NOT NULL
                 )"""
             )
-            # Un-seeded books (no Hardcover id — the bare watch-imports) that the
-            # enrich sweep keeps failing to match. `fail_count` is the number of
-            # sweeps the book has been seen still un-seeded; at the stuck threshold
-            # it is marked `stuck` (dropped from the 30-min sweep so it stops being
-            # re-poked) and surfaced ONCE in the daily digest (`reported`) for the
-            # human to delete or keep. A book that seeds or is deleted drops out of
-            # the un-seeded set and is pruned from this table.
+            # Books without a Hardcover ID that `enrich` cannot get linked. `fail_count` counts
+            # the sweeps, a `stuck` book is left out of them, and `reported` keeps it to one
+            # summary.
             c.execute(
                 """CREATE TABLE IF NOT EXISTS enrich_state(
                     book_id INTEGER PRIMARY KEY,
@@ -115,13 +99,7 @@ class Store:
                     reported INTEGER NOT NULL DEFAULT 0
                 )"""
             )
-            # Settled, non-actionable series-audit verdicts (correct / standalone /
-            # no-position), cached so the nightly sweep stops re-querying Hardcover for
-            # books that aren't going to change. `fingerprint` is the book identity the
-            # verdict depends on (hcid + isbn + series name/number) — if it changes the
-            # entry no longer matches and the book is re-queried. `expires_at` is a
-            # per-entry JITTERED epoch so a bulk-populated cache expires as a trickle,
-            # not all on one night (no nightly thundering herd).
+            # Settled series-audit verdicts, so an unchanged book is not looked up every run.
             c.execute(
                 """CREATE TABLE IF NOT EXISTS series_verdict(
                     book_id INTEGER PRIMARY KEY,
@@ -141,10 +119,8 @@ class Store:
                     expires_at REAL NOT NULL
                 )"""
             )
-            # Identified books the series audit can't fix (corrupt name / unhealable
-            # variant) — the delete/re-download candidates. `reported` surfaces each in
-            # the digest exactly once; a fingerprint change (the metadata moved) re-opens
-            # it. Pruned when a book drops out of the unfixable set.
+            # Books the series audit cannot fix. `reported` keeps each to one summary until its
+            # fingerprint changes.
             c.execute(
                 """CREATE TABLE IF NOT EXISTS series_manual(
                     book_id INTEGER PRIMARY KEY,
@@ -178,11 +154,9 @@ class Store:
 
     @contextmanager
     def _conn(self):
-        """A connection that commits on clean exit and ALWAYS closes — the bare
-        sqlite3 context manager commits but leaks the handle (fd leak + a noisy
-        ResourceWarning in the long-running maintain process). timeout=30 is the
-        busy handler: the 30-min enrich timer and the nightly maintain can overlap
-        on this file, and WAL lets the reader side proceed while one writes."""
+        """A connection that commits on success and always closes, which sqlite3's own context
+        manager does not do. Scheduled runs can overlap on this file, hence WAL and the
+        long timeout."""
         c = sqlite3.connect(self.path, timeout=30.0)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
@@ -270,14 +244,12 @@ class Store:
             return {(r["book_id"], r["fingerprint"]) for r in c.execute(
                 "SELECT DISTINCT book_id, fingerprint FROM escalations WHERE settled=1")}
 
-    # --- enrich memory (don't keep re-poking the unseedable; surface them once) ---
+    # --- enrich memory (stop retrying what never matches, report it once) ---
 
     def enrich_observe(self, unseeded_ids, stuck_after):
-        """Record one enrich sweep. `unseeded_ids` is the full current set of books
-        that still lack a Hardcover id. Each is upserted with fail_count+1; any
-        previously-tracked id NOT in the set has seeded or been deleted, so it is
-        pruned. A book crosses to `stuck` at fail_count >= stuck_after. Returns the
-        set of currently-stuck book_ids."""
+        """Record one sweep. `unseeded_ids` must be every book that still lacks a Hardcover ID:
+        a tracked book that is not in it is dropped. A book is stuck from its
+        `stuck_after`-th sweep. Returns the stuck book_ids."""
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
         ids = {int(b) for b in unseeded_ids}
         with self._conn() as c:
@@ -304,14 +276,13 @@ class Store:
                     c.execute("SELECT book_id FROM enrich_state WHERE stuck=1")]
 
     def enrich_stuck_unreported(self):
-        """Stuck books not yet surfaced in a digest (the actionable list)."""
+        """Stuck books that no summary has listed yet."""
         with self._conn() as c:
             return [dict(r) for r in c.execute(
                 "SELECT * FROM enrich_state WHERE stuck=1 AND reported=0 ORDER BY book_id")]
 
     def enrich_mark_reported(self, book_ids):
-        """Mark stuck books as surfaced — they will not appear in a later digest
-        (silence = keep). Returns rows touched."""
+        """Keep stuck books out of later summaries. Returns rows touched."""
         with self._conn() as c:
             return c.executemany(
                 "UPDATE enrich_state SET reported=1 WHERE book_id=?",
@@ -343,8 +314,8 @@ class Store:
             return c.execute("DELETE FROM series_verdict WHERE book_id=?", (int(book_id),)).rowcount
 
     def series_verdict_prune(self, before=None):
-        """Drop entries expired before `before` (default: now). Bounds the table so a
-        deleted book's row, which the survey will never revisit, can't linger forever."""
+        """Drop entries that expired before `before` (default: now), which also removes the
+        rows of deleted books."""
         cutoff = time.time() if before is None else float(before)
         with self._conn() as c:
             return c.execute("DELETE FROM series_verdict WHERE expires_at < ?", (cutoff,)).rowcount
@@ -366,11 +337,9 @@ class Store:
     # --- series manual-review list (identified books the audit can't fix) ---
 
     def series_manual_observe(self, items):
-        """Record the current set of unfixable series books — `items` is the full
-        [(book_id, fingerprint)] the audit flagged but could not heal. A book whose
-        fingerprint changed (its metadata moved) re-opens (reported=0); books no longer
-        in the set are pruned. Returns the book_ids not yet reported — the new ones to
-        surface once in the digest (delete/re-download candidates)."""
+        """Record the full set of [(book_id, fingerprint)] the audit cannot fix, and drop books
+        that are no longer in it. A changed fingerprint makes a book unreported again.
+        Returns the unreported book_ids."""
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
         cur = {int(b): fp for b, fp in items}
         with self._conn() as c:
@@ -391,8 +360,8 @@ class Store:
                     c.execute("SELECT book_id FROM series_manual WHERE reported=0")]
 
     def series_manual_mark_reported(self, book_ids):
-        """Mark surfaced books reported — they won't reappear in a later digest unless
-        their fingerprint changes. Returns rows touched."""
+        """Keep books out of later summaries until their fingerprint changes. Returns rows
+        touched."""
         with self._conn() as c:
             return c.executemany("UPDATE series_manual SET reported=1 WHERE book_id=?",
                                  [(int(b),) for b in book_ids]).rowcount

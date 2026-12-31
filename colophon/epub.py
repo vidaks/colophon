@@ -1,10 +1,4 @@
-"""EPUB inspection: read-only metadata extraction using the standard library.
-
-Extracts two signals when online title and author matching confidence is low:
-the OPF package identifier ISBNs, and copyright page text for language model
-comparison.
-Malformed or DRM-protected files return None rather than raising exceptions.
-"""
+"""Read-only EPUB inspection: ISBNs, title, author, copyright page, opening pages and language."""
 import os
 import re
 import zipfile
@@ -15,7 +9,7 @@ from . import languages
 _COLO = re.compile(r'(?i)\b(isbn|all rights reserved|first published|copyright|©|'
                    r'published by|a cip|library of congress|e-?book|edition)\b')
 _TEXT_ISBN = re.compile(r'(?i)\bisbn(?:\s*-?\s*(?:13|10))?[:\s#]*([0-9][0-9\s-]{8,17}[0-9Xx])\b')
-_MAX_COLOPHON = 4000          # ~300 tokens — the marginal cost measured for the resolve call
+_MAX_COLOPHON = 4000
 _FRONT_BACK = 6              # how many leading/trailing spine items count as matter
 _MAX_PROSE_CHARS = 14000
 _MAX_OPENING = 6000
@@ -56,9 +50,8 @@ def _isbns_from_text(text):
 
 
 def _isbns(opf):
-    """Normalized ISBN-13/10 from every `dc:identifier`, in document order, deduped.
-    A 10-digit value is only taken when the element says ISBN or it checksums — a bare
-    digit run (e.g. a UUID) is not an ISBN."""
+    """Normalized ISBNs from every `dc:identifier`, in document order. A 10-digit value counts
+    only when the element says ISBN or the checksum is right: other ids are digit runs too."""
     out = []
     for raw in re.findall(r'(?is)<dc:identifier[^>]*>(.*?)</dc:identifier>', opf):
         txt = _strip(raw)
@@ -76,11 +69,9 @@ def _dc(opf, tag):
 
 
 def inspect(path):
-    """Return {opf_isbns, colophon_text, opening_text, opf_title, opf_author, publisher,
-    year, ...} or None.
+    """Return the file's signals as a dict, or None when its container, OPF or a page is corrupt.
 
-    `colophon_text` is "" when no page looks like a colophon (e.g. indie EPUBs with
-    only a cover) — the caller should treat empty as "no usable colophon signal"."""
+    `colophon_text` is "" when no page looks like a copyright page."""
     try:
         z = zipfile.ZipFile(path)
         container = z.read('META-INF/container.xml').decode('utf-8', 'replace')
@@ -108,6 +99,8 @@ def inspect(path):
             pages.append(_strip(z.read(zp).decode('utf-8', 'replace')))
         except KeyError:
             continue
+        except Exception:  # the pages that are left could identify another book
+            return None
 
     best_text, best_score, best_hits = "", -1, 0
     n = len(pages)

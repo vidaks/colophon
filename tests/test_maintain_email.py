@@ -1,11 +1,13 @@
-"""maintain CLI email paths — no network, no SMTP, no writes. Run: python -m unittest -v
-
-Covers the safety-critical guarantee: a crash before the summary is composed must
-still send the heartbeat email (the `finally` in cmd_maintain). The happy and
-aborted render paths are covered by the render smoke + live runs.
+"""maintain CLI email paths: a crash before the summary exists must still send a mail.
+No network, no SMTP, no writes.
 """
 import argparse
+import contextlib
+import io
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 from colophon import cli, maintain, oversight
 
@@ -31,8 +33,7 @@ class CrashStillEmails(unittest.TestCase):
         oversight.send_email, maintain.run_maintain = self._send, self._run
 
     def test_crash_before_summary_still_emails(self):
-        # run_maintain itself swallows phase failures, but an unexpected throw must
-        # not eat the heartbeat: the finally sends a [CRASH] notice, then re-raises.
+        # The finally in cmd_maintain sends a [CRASH] notice, then the error is raised again.
         maintain.run_maintain = _boom
         with self.assertRaises(RuntimeError):
             cli.cmd_maintain(_args(email=True), None, None)
@@ -49,8 +50,8 @@ class CrashStillEmails(unittest.TestCase):
 
 
 class IsNoteworthy(unittest.TestCase):
-    """Only a run that changed something / errored / has a new stuck book pushes;
-    a clean no-op stays silent so a frequent schedule does not spam."""
+    """Only a run that failed or has a book for manual review pushes. Routine heals stay
+    silent."""
 
     def _res(self, **kw):
         d = {"ok": True, "backfill": {"healed": 0}, "resolve": {"proposals": []},
@@ -73,6 +74,35 @@ class IsNoteworthy(unittest.TestCase):
     def test_unfixable_or_stuck_surfaces(self):
         self.assertTrue(maintain.is_noteworthy(self._res(manual=[{"book_id": 1}])))
         self.assertTrue(maintain.is_noteworthy(self._res(stuck=[{"book_id": 1}])))
+
+
+class EmailAndNotify(unittest.TestCase):
+    """--email mails every run, whether --notify also pushes it or not."""
+
+    def _run(self, pushed=True, mailed=True, **res):
+        res = {"ok": True, "stuck": [], "manual": [], **res}
+        store = mock.Mock()
+        with mock.patch.object(maintain, "run_maintain", return_value=res), \
+             mock.patch.object(maintain, "render_summary", return_value="summary"), \
+             mock.patch.object(maintain, "subject", return_value="subject"), \
+             mock.patch.object(maintain, "push", return_value=(pushed, "stub")) as push, \
+             mock.patch.object(oversight, "send_email", return_value=(mailed, "stub")) as mail, \
+             mock.patch.dict(os.environ, {"COLOPHON_REPORTS": tempfile.mkdtemp()}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_maintain(_args(apply=True, email=True, notify=True), None, store)
+        return push.call_count, mail.call_count, store.enrich_mark_reported.call_count
+
+    def test_noteworthy_run_is_pushed_and_mailed(self):
+        self.assertEqual(self._run(ok=False)[:2], (1, 1))
+
+    def test_routine_run_is_only_mailed(self):
+        self.assertEqual(self._run()[:2], (0, 1))
+
+    def test_stuck_books_are_marked_once_either_message_arrives(self):
+        stuck = [{"book_id": 1}]
+        self.assertEqual(self._run(stuck=stuck, pushed=False), (1, 1, 1))
+        self.assertEqual(self._run(stuck=stuck, mailed=False), (1, 1, 1))
+        self.assertEqual(self._run(stuck=stuck, pushed=False, mailed=False), (1, 1, 0))
 
 
 class ConditionalNotify(unittest.TestCase):

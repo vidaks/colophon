@@ -1,14 +1,13 @@
-"""series_audit categorization + the maintain series phase. No network, no writes.
-Run: python -m unittest -v
-
-audit_one is pure once the Hardcover lookup is stubbed, so most coverage targets it
-directly. The grouping (series-name-missing) path is the new surface (Symptom 1).
-"""
+"""series_audit categorization + the maintain series phase. No network, no writes."""
+import os
+import tempfile
 import time
 import unittest
+import urllib.error
 from unittest import mock
 
-from colophon import maintain, series_audit
+from colophon import heal, maintain, oversight, series_audit
+from colophon.store import Store
 
 
 def _stub_lookup(mapping):
@@ -47,8 +46,7 @@ class AuditOne(unittest.TestCase):
         self.assertIsNone(fix)
 
     def test_ungrouped_title_must_corroborate_hcid(self):
-        # An ungrouped MIS-SEED: the hcid's title is a different work. No grouping
-        # write may be derived from a suspect identity → resolver, not a heal.
+        # The hcid's title is a different work, so nothing may be written from it.
         _stub_lookup({"100": {"title": "Foundation and Empire", "series": "Foundation",
                               "position": 2, "isbn": "9780553293357"}})
         b = _row(title="Foundation", series_name="", isbn="9788424117788")
@@ -58,8 +56,7 @@ class AuditOne(unittest.TestCase):
         self.assertIn("does not corroborate", reason)
 
     def test_ungrouped_already_canonical_refreshes_to_rederive(self):
-        # Same ISBN as Hardcover's canonical → no ISBN swap to make, but Hardcover
-        # DOES place it in a series, so a plain REPLACE_MISSING refresh re-derives it.
+        # Already on the canonical ISBN, so a REPLACE_MISSING refresh derives the series.
         _stub_lookup({"100": {"title": "T", "series": "Dune", "position": 1,
                               "isbn": "9780441013593"}})
         cat, reason, fix = series_audit.audit_one(_row(isbn="978-0-441-01359-3"), {})
@@ -68,8 +65,7 @@ class AuditOne(unittest.TestCase):
         self.assertIn("refresh to re-derive", reason)
 
     def test_ungrouped_no_canonical_isbn_refreshes_to_rederive(self):
-        # Hardcover has the series but exposes no canonical ISBN to swap to → the
-        # book's existing ISBN still re-derives the series on a REPLACE_MISSING refresh.
+        # No canonical ISBN to change to, so a REPLACE_MISSING refresh derives the series.
         _stub_lookup({"100": {"title": "T", "series": "Dune", "position": 1, "isbn": None}})
         cat, reason, fix = series_audit.audit_one(_row(isbn="9788424117788"), {})
         self.assertEqual(cat, "series-name-missing")
@@ -97,9 +93,7 @@ class AuditOne(unittest.TestCase):
         self.assertEqual(fix, ("9780441013593", "100"))
 
     def test_number_mismatch_wrong_volume_not_healed(self):
-        # The commonest mis-seed: the wrong VOLUME of the right series. Same series
-        # name, different number, and the hcid's title is a sibling title. Healing
-        # would lock the wrong book — hold the fix; the audit routes it to the resolver.
+        # The wrong VOLUME of the right series: a heal would lock the wrong book.
         _stub_lookup({"100": {"title": "Foundation and Empire", "series": "Foundation",
                               "position": 2, "isbn": "9780553293357"}})
         b = _row(title="Foundation", series_name="Foundation", series_number="1",
@@ -110,9 +104,8 @@ class AuditOne(unittest.TestCase):
         self.assertIn("not auto-healed", reason)
 
     def test_uses_featured_position_not_the_lowest_membership(self):
-        # An Expanse novella: book_by_id's default (lowest) position is 0.1 ("The Expanse
-        # (Chronological)"), but grimmory derives the FEATURED "The Expanse" #2.7. Compare
-        # against featured → number-ok; comparing against 0.1 was a heal that re-fired forever.
+        # The server derives the FEATURED series, so a comparison with the default (lowest)
+        # position would heal this book again on every run.
         _stub_lookup({"100": {
             "title": "Drive", "isbn": "9780356519371",
             "series": "The Expanse (Chronological)", "position": 0.1,  # default (lowest)
@@ -181,8 +174,7 @@ class AuditOne(unittest.TestCase):
         self.assertIsNone(fix)
 
     def test_series_name_variant_heals_when_title_matches(self):
-        # Name differs but the book TITLE corroborates the hcid → it's a stale
-        # variant name; heal to canonical so grimmory re-derives the right one.
+        # The title matches the hcid, so only the series name is wrong.
         _stub_lookup({"100": {"title": "The Way of Kings", "series": "The Stormlight Archive",
                               "position": 1, "isbn": "9780765326355"}})
         b = _row(title="The Way of Kings", series_name="Cosmere Saga",
@@ -237,8 +229,7 @@ class AuditOne(unittest.TestCase):
         self.assertIsNone(fix)
 
     def test_series_mismatch_deferred_when_title_also_differs(self):
-        # Name AND title disagree → the hcid itself is suspect (a real mis-seed):
-        # leave it for the resolver, do NOT lock a wrong identity.
+        # Name AND title disagree, so the hcid is suspect and must not be locked.
         _stub_lookup({"100": {"title": "Dune", "series": "Dune", "position": 1,
                               "isbn": "9780441013593"}})
         b = _row(title="The Hobbit", series_name="Middle-earth", series_number="1")
@@ -319,6 +310,52 @@ class RunRegroup(unittest.TestCase):
         self.assertEqual(g.calls, [([9], "REPLACE_MISSING")])
         self.assertTrue(res["categories"]["series-name-missing"][0]["applied"])
 
+    def _apply(self, g, book):
+        store = Store(path=os.path.join(tempfile.mkdtemp(), "t.db"))
+        with mock.patch.object(heal, "snapshot", side_effect=lambda bid: dict(book)), \
+             mock.patch.object(series_audit.grimmory, "snapshot", side_effect=lambda bid: dict(book)), \
+             mock.patch.object(series_audit.grimmory.time, "sleep"):
+            res = series_audit.run(apply=True, g=g, store=store)
+            if res["run_id"]:
+                heal.revert_run(g, store, res["run_id"], dry_run=False)
+        return res, [r for r in store.recent(9) if r["action"] != "revert"]
+
+    def test_batch_is_recorded_and_revert_empties_the_filled_fields(self):
+        book = {"title": "The Ungrouped One", "series_name": None, "description": None}
+        filled = {}
+
+        class Server:
+            def refresh(self, ids, refresh_covers=True, replace_mode="REPLACE_ALL"):
+                filled.update(series_name="Foundation", description="Text")
+                book.update(filled)
+
+            def put_metadata(self, bid, meta, clear_flags=None):
+                filled["cleared"] = clear_flags
+                filled["title"] = meta["title"]
+
+        res, rows = self._apply(Server(), book)
+        self.assertEqual(res["regrouped"], 1)
+        self.assertEqual([(r["action"], r["book_id"], r["ok"], r["run_id"]) for r in rows],
+                         [("refresh-missing", 9, 1, res["run_id"])])
+        self.assertEqual(filled["cleared"], {"seriesName": True, "description": True})
+        self.assertEqual(filled["title"], "The Ungrouped One")
+
+    def test_only_a_refresh_that_may_have_started_is_recorded(self):
+        for error, recorded in ((series_audit.grimmory.GrimmoryError("500"), 0),
+                                (urllib.error.URLError("refused"), 0), (TimeoutError("slow"), 1)):
+            g = mock.Mock()
+            g.refresh.side_effect = error
+            res, rows = self._apply(g, {"title": "The Ungrouped One"})
+            self.assertEqual((res["regrouped"], res["errors"]), (0, 1))
+            self.assertEqual([r["ok"] for r in rows], [0] * recorded)
+
+    def test_oversight_counts_the_refresh_as_a_write(self):
+        store = Store(path=os.path.join(tempfile.mkdtemp(), "t.db"))
+        for run in ("run-1", "run-2"):
+            store.record(run, 9, "refresh-missing", False, True)
+        res = oversight.review(store)
+        self.assertEqual((res["writes"], res["verdict"]), (2, "DRIFT"))
+
 
 class _FakeStore:
     """Minimal store exposing just the verdict-cache surface run() touches."""
@@ -370,8 +407,31 @@ class VerdictCache(unittest.TestCase):
         series_audit.grimmory._db, series_audit.audit._book_by_id = self._db, self._lookup
 
     def _fp(self):
-        return series_audit._fingerprint(
-            {"hcid": "100", "isbn": "9780441013593", "series_name": "Dune", "series_number": "5"})
+        return series_audit._cache_key(
+            _row(title="Dune 5", isbn="9780441013593", series_name="Dune", series_number="5"))
+
+    def test_changed_title_spelling_or_lock_is_requeried(self):
+        base = "9\tDune 5\t100\tDune\t5\t9780441013593\t0\t0\t0"
+        for row in (base.replace("Dune 5", "Dune Messiah"), base.replace("\tDune\t", "\tDUNE\t"),
+                    *(base[:-5] + locks for locks in ("1\t0\t0", "0\t1\t0", "0\t0\t1"))):
+            store = _FakeStore({9: (self._fp(), "number-ok", time.time() + 1e6)})
+            self.lookups.clear()
+            with mock.patch.object(series_audit.grimmory, "_db",
+                                   lambda sql: "" if "series_name IS NULL OR" in sql else row):
+                series_audit.run(store=store)
+            self.assertEqual(len(self.lookups), 1, row)
+
+    def test_forced_run_drops_a_verdict_that_no_longer_holds(self):
+        store = _FakeStore({9: (self._fp(), "number-ok", time.time() + 1e6)})
+        with mock.patch.object(series_audit.audit, "_book_by_id", return_value={
+                "series": "Dune", "position": 6, "isbn": "9780441013593", "title": "Dune 5"}):
+            series_audit.run(store=store, force=True)
+        self.assertEqual(store.deletes, [9])
+
+    def test_unchanged_book_with_a_fresh_entry_is_not_requeried(self):
+        store = _FakeStore({9: (self._fp(), "number-ok", time.time() + 1e6)})
+        series_audit.run(store=store)
+        self.assertEqual(self.lookups, [])
 
     def test_miss_caches_then_hit_skips_the_lookup(self):
         store = _FakeStore()
@@ -486,6 +546,12 @@ class MaintainSeriesPhase(unittest.TestCase):
         self.assertEqual(res["series"]["healed"], 1)
         self.assertIn("Series (numbering + grouping)", maintain.render_summary(res))
 
+    def test_force_reaches_the_series_audit(self):
+        for force in (True, False):
+            with mock.patch.object(maintain.series_audit, "run", return_value={"errors": 0}) as run:
+                maintain.run_maintain(None, None, apply=False, force=force)
+            self.assertEqual(run.call_args.kwargs.get("force"), force)
+
     def test_series_failure_isolated(self):
         def _boom(**k):
             raise RuntimeError("hardcover down")
@@ -500,8 +566,7 @@ class MaintainSeriesPhase(unittest.TestCase):
 
 
 class ManualRenderInstruction(unittest.TestCase):
-    """A surfaced book renders as a verbatim, actionable 'rename FROM → TO' line — not
-    prose — so the notification tells the user exactly what to change in grimmory."""
+    """A manual book renders as a 'rename FROM → TO' line."""
 
     def _res(self, manual):
         return {"ts": "now", "apply": True, "ok": True, "aborted": False, "errors": [],

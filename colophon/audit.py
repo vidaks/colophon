@@ -1,15 +1,8 @@
-"""Library-wide metadata audit (read-only; writes nothing to the server).
+"""Library-wide metadata audit. Read-only on the server.
 
-Catalogs books in the library and produces a summary report:
-  - mis-seeds: provider title disagrees with the local book title
-  - sets/omnibus: collections or boxed sets
-  - low-confidence: matching title on an obscure or non-canonical edition
-  - heal-isbn: valid identity with missing or broken ISBN
-  - no-hcid: unidentified books lacking a provider ID
-  - duplicates: duplicate copies of the same book
-
-Hardcover queries are cached in memory and rate-limited. `maintain` runs also keep the
-verdicts that need no action in SQLite, so unchanged books cost no query.
+Sorts every book into a category (see `audit_book`) and lists duplicate copies. Hardcover
+answers are cached in memory and rate-limited. With a store, verdicts that need no action
+are kept in SQLite, so an unchanged book costs no query.
 """
 import os
 import random
@@ -61,9 +54,9 @@ def audit_book(b):
     if (cand.get("users_count") or 0) < LOW_USERS:
         flags.append(f"obscure (users={cand['users_count']})")
     if len(re.sub(r"\D", "", isbn)) != 13:
-        # Only the broken-ISBN band leads to a write, so only here does loose-vs-strict
-        # matter (mirrors matcher.propose — a valid-ISBN book with a decorated title
-        # must stay ok, not be fed to the resolver every night).
+        # Backfill heals these books, so the title needs the strict match, as in
+        # matcher.propose. With a valid ISBN, a decorated title must stay ok, or the resolver
+        # would get the book on every run.
         if not matcher._title_match_strict(title, cand["title"]):
             return "review-misseed", f"title only loosely matches hcid: {title!r} vs {cand['title']!r}"
         return "heal-isbn", f"identity ok, ISBN broken/missing ({isbn or 'none'})"
@@ -72,14 +65,13 @@ def audit_book(b):
     return "ok", "matches"
 
 
-# Re-export; the survey SQL lives in the grimmory seam. Kept as a module attribute
-# because the resolver (and tests) reach it as audit.all_books.
+# The resolver and the tests reach the survey as audit.all_books.
 all_books = grimmory.all_books
 
 
 def find_duplicates(books):
-    """Group by normalized title+author; return groups with >1 book, with a
-    suggested keeper (largest file = most complete; tie-break newest)."""
+    """Groups of books with the same normalized title and author. The suggested keeper is the
+    largest file, then the newest."""
     groups = defaultdict(list)
     for b in books:
         key = matcher._norm(b["title"]) + " :: " + matcher._norm(b["authors"])
@@ -150,17 +142,17 @@ def render_report(result):
         for b, reason in sorted(cats[key], key=lambda x: x[0]["book_id"]):
             L.append(f"- `{b['book_id']}` {b['title']!r} — {reason}")
 
-    section("Likely mis-seeds (wrong identity)", "review-misseed", " — Haiku-resolve or manual")
-    section("Sets / omnibus", "review-set", " — keep-latest policy")
+    section("Likely mis-seeds (wrong identity)", "review-misseed", " — run `resolve` or fix by hand")
+    section("Sets / omnibus", "review-set", " — the match is a collection, check by hand")
     section("Low-confidence matches", "review-lowconf", " — obscure/non-canonical edition")
     section("Unidentified (no Hardcover id)", "no-hcid")
     section("ISBN auto-heal candidates", "heal-isbn")
     section("Provider lookup errors (403/etc.)", "error")
     if dups:
-        L.append(f"\n## Duplicate groups ({len(dups)}) — keep-latest, soft-delete the rest\n")
+        L.append(f"\n## Duplicate groups ({len(dups)}) — the largest file is the suggested keeper\n")
         for d in dups:
             L.append(f"\n**{d['members'][0]['title']!r}** — {len(d['members'])} copies "
-                     f"(suggest keep `{d['keeper']}`, the largest):")
+                     f"(suggest keep `{d['keeper']}`):")
             for b in sorted(d["members"], key=lambda b: -b["kb"]):
                 mark = "  ← keep" if b["book_id"] == d["keeper"] else ""
                 L.append(f"  - `{b['book_id']}`  {b['kb']} KB  added {b['added']}{mark}")

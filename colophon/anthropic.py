@@ -1,10 +1,9 @@
 """Language model calls for book identification.
 
-`adjudicate` has a small model (Claude Haiku) choose among supplied candidates. It uses
-the Anthropic Messages API with ANTHROPIC_API_KEY, or the local `claude` CLI tool with
-existing login credentials. `ask_with_tool` lets a stronger model call one tool before it
-answers, and needs the API key.
-The caller validates every chosen ID against the candidates the model was shown.
+`adjudicate` has a small model choose among supplied candidates. It uses the Anthropic API
+with ANTHROPIC_API_KEY, or else the logged-in `claude` CLI. `ask_with_tool` lets a stronger
+model call one tool before it answers, and needs the API key.
+The caller must check every chosen ID against the candidates the model was shown.
 """
 import json
 import os

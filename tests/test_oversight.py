@@ -1,14 +1,11 @@
-"""Oversight verdict + render — no network, no DB. Run: python -m unittest -v
-
-Covers the active-vs-settled split: oscillation is only DRIFT while it is still
-happening. A book that oscillated earlier in the window but has gone quiet is
-surfaced as resolved (REVIEW), not flagged as active drift.
+"""Oversight verdict and report. Oscillation is DRIFT only while it still happens; a book
+that has gone quiet is REVIEW. No network, no DB.
 """
 import unittest
 
 from colophon import oversight
 
-NOW = 1_750_000_000.0   # fixed epoch (mid-2026 summer; no DST edge within the window)
+NOW = 1_750_000_000.0   # fixed epoch (mid-June, so no DST change in the window)
 
 
 def _ago(days=0, hours=0):
@@ -37,7 +34,7 @@ def _osc(book_id, run_tag, *hour_offsets):
 
 class SettledOscillation(unittest.TestCase):
     def test_settled_only_is_review_not_drift(self):
-        # Two books, each oscillated ~4 days ago then quiet — the user's scenario.
+        # Two books that oscillated about 4 days ago and then went quiet.
         rows = _osc(546, "a", 4 * 24 + 5, 4 * 24 + 1) + _osc(679, "b", 4 * 24 + 6, 4 * 24 + 2)
         res = oversight.review(FakeStore(rows), now=NOW)
         self.assertEqual(res["verdict"], "REVIEW")

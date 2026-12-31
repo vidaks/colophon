@@ -1,9 +1,4 @@
-"""Deterministic matcher: produce metadata update proposals for books.
-
-When a book already carries a Hardcover ID and the local title matches the provider,
-this module retrieves the canonical ISBN and proposes an update if the stored ISBN
-is missing or malformed. Collections, boxed sets, and title mismatches are flagged
-for review rather than updated automatically.
+"""Deterministic matcher: propose an ISBN heal for a book that has a Hardcover ID.
 
 Proposal actions:
   heal            - set canonical ISBN and provider IDs, then refresh
@@ -12,7 +7,7 @@ Proposal actions:
   skip            - no canonical ISBN available from provider
   review-set      - collection or boxed set requiring review
   review-misseed  - local title disagrees with provider title
-  review          - no provider ID (requires title and author resolution)
+  review          - no provider ID, or the lookup failed
 """
 import re
 
@@ -28,9 +23,8 @@ def _norm(s):
 
 
 def _title_match(a, b):
-    """LOOSE match — good enough to ROUTE a book (review vs ok), never to WRITE.
-    Substring containment means "Foundation" matches "Foundation and Empire"; gating
-    a heal on this would lock the wrong work (series title-prefix naming is common)."""
+    """Loose match: may route a book to review, never allow an identity write on its own.
+    Containment counts, so "Foundation" matches "Foundation and Empire"."""
     na, nb = _norm(a), _norm(b)
     if not na or not nb:
         return False
@@ -41,13 +35,10 @@ def _title_match(a, b):
 
 
 def _title_match_strict(a, b):
-    """Near-exact match — the bar for AUTO-HEALING. Normalized equality, also accepted
-    with a ':'-subtitle stripped from ONE side against the other's FULL title
-    ("Mistborn: The Final Empire" vs "Mistborn"). Never prefix-vs-prefix: stripping
-    both sides would bless same-franchise siblings ("Star Wars: Thrawn" vs
-    "Star Wars: Thrawn Ascendancy"). Prefix titles ("Dune" vs "Dune Messiah")
-    deliberately fail: anything looser goes to the resolver, which validates the
-    identity before a lock."""
+    """Near-exact match, required for an automatic heal: equal after normalization, or equal
+    once the ':' subtitle of ONE side is dropped ("Mistborn: The Final Empire", "Mistborn").
+    Dropping both would match siblings ("Star Wars: Thrawn", "Star Wars: Thrawn Ascendancy").
+    A prefix title ("Dune", "Dune Messiah") must fail, so the resolver checks it."""
     na, nb = _norm(a), _norm(b)
     if not na or not nb:
         return False
@@ -74,7 +65,7 @@ def _digits(s):
 
 
 def is_set(cand):
-    """Set/omnibus heuristic from POC1: collection title, or low users + big pages."""
+    """Heuristic for a set or omnibus: a collection title, or few users and many pages."""
     if _COLLECTION.search(cand.get("title") or ""):
         return True
     return (cand.get("users_count") or 0) < 100 and (cand.get("pages") or 0) >= 1000
@@ -118,15 +109,13 @@ def propose(snap):
                    reason=("already canonical" if _digits(cur) == canon
                            else f"valid non-canonical edition ({cur}); left as-is"))
         return out
-    # A write needs near-exact title agreement; a loose (substring/overlap) match is
-    # only strong enough to route. Otherwise "Foundation" carrying the hcid of
-    # "Foundation and Empire" would be healed and LOCKED to the wrong work.
+    # A loose match is not enough for a write: "Foundation" with the ID of "Foundation and
+    # Empire" would be healed and LOCKED to the wrong work.
     if not _title_match_strict(snap.get("title"), cand["title"]):
         out.update(action="review-misseed",
                    reason=f"title only loosely matches hcid: {snap.get('title')!r} vs "
                           f"{cand['title']!r} — adjudicate before a write")
         return out
-    # stored ISBN is missing/malformed and the identity is right → heal.
     out.update(action="heal", isbn=canon, hcid=str(cand["hcid"]), slug=cand["slug"],
                confidence=0.95, reason=f"set canonical ISBN {canon} (was {cur or 'none'})")
     return out

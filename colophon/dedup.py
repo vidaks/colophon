@@ -314,7 +314,10 @@ def run(g=None, store=None, apply=False, allow_delete=None):
             loser_ids = [m["book_id"] for m in grp["losers"]]
             snaps = {bid: grimmory.snapshot(bid) for bid in loser_ids}
             try:
-                g.delete_books(loser_ids)
+                left = g.delete_books(loser_ids) or []
+                if left:
+                    errors.append(f"keep={keep['book_id']} deleted={loser_ids}: the server could "
+                                  f"not delete the files of {left}")
                 for m in grp["losers"]:
                     bid = m["book_id"]
                     deleted_book_ids.add(bid)
@@ -322,6 +325,7 @@ def run(g=None, store=None, apply=False, allow_delete=None):
                                     "kept_book_id": keep["book_id"], "reason": grp["reason"]})
                     if store:
                         store.record(run_id, bid, "dedup-delete", dry_run=False, ok=True,
+                                     error="file left on disk" if bid in left else None,
                                      before=snaps.get(bid),
                                      target={"kept_book_id": keep["book_id"], "reason": grp["reason"]})
             except Exception as e:  # noqa: BLE001 — record failure, continue other groups
