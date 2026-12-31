@@ -267,20 +267,20 @@ def cmd_maintain(args, g, store):
         print(body)
         print(f"(report written to {path})")
     finally:
-        # --email mails every run and --notify pushes only a noteworthy one. With both, a
-        # noteworthy run is pushed and not mailed.
         do_notify = args.notify and M.is_noteworthy(res)
         if do_notify or args.email:
             subject = M.subject(res) if res else "Colophon maintain [CRASH] — see host journal"
             body = body or ("Colophon maintain crashed before producing a summary.\n"
                             "Check `journalctl -u colophon.service` on the host.\n")
+            pushed = mailed = False
             if do_notify:
-                ok, detail = M.push(subject, body)
+                pushed, detail = M.push(subject, body)
                 print(f"notify: {detail}")
-            else:
+            if args.email:
                 from . import oversight
-                ok, detail = oversight.send_email(subject, body)
+                mailed, detail = oversight.send_email(subject, body)
                 print(f"email: {detail}")
+            ok = pushed or mailed
             # Each stuck book is listed once, so mark it only after delivery, and never on
             # a dry run.
             if ok and args.apply and res and res.get("stuck"):
