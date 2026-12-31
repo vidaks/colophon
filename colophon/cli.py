@@ -392,7 +392,8 @@ def main(argv=None):
     ov.add_argument("--email", action="store_true", help="send email notification if warnings or errors are found")
     mt = sub.add_parser(
         "maintain",
-        help="run backfill, resolve, and series audits in one pass (dry-run unless --apply)",
+        help="run backfill, resolve, dedup, series-audit and upcoming (dry-run unless --apply). "
+             "With --apply, dedup also needs COLOPHON_ALLOW_DELETE=1 and COLOPHON_MAINTAIN_DEDUP=1",
     )
     mt.add_argument("--limit", type=int, default=20, help="maximum books to survey during backfill")
     mt.add_argument(
@@ -403,11 +404,11 @@ def main(argv=None):
     )
     mt.add_argument("--apply", action="store_true", help="write changes to the server")
     mt.add_argument("--force", action="store_true", help="retry unresolvable books and look up unchanged books again")
-    mt.add_argument("--email", action="store_true", help="send daily summary report via email")
+    mt.add_argument("--email", action="store_true", help="email the summary of every run")
     mt.add_argument(
         "--notify",
         action="store_true",
-        help="send summary via COLOPHON_NOTIFY_CMD only when changes or errors occur",
+        help="push the summary via COLOPHON_NOTIFY_CMD only when a phase fails or a book needs manual review",
     )
     ve = sub.add_parser(
         "verify",

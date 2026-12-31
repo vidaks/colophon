@@ -142,17 +142,17 @@ def render_report(result):
         for b, reason in sorted(cats[key], key=lambda x: x[0]["book_id"]):
             L.append(f"- `{b['book_id']}` {b['title']!r} — {reason}")
 
-    section("Likely mis-seeds (wrong identity)", "review-misseed", " — Haiku-resolve or manual")
-    section("Sets / omnibus", "review-set", " — keep-latest policy")
+    section("Likely mis-seeds (wrong identity)", "review-misseed", " — run `resolve` or fix by hand")
+    section("Sets / omnibus", "review-set", " — the match is a collection, check by hand")
     section("Low-confidence matches", "review-lowconf", " — obscure/non-canonical edition")
     section("Unidentified (no Hardcover id)", "no-hcid")
     section("ISBN auto-heal candidates", "heal-isbn")
     section("Provider lookup errors (403/etc.)", "error")
     if dups:
-        L.append(f"\n## Duplicate groups ({len(dups)}) — keep-latest, soft-delete the rest\n")
+        L.append(f"\n## Duplicate groups ({len(dups)}) — the largest file is the suggested keeper\n")
         for d in dups:
             L.append(f"\n**{d['members'][0]['title']!r}** — {len(d['members'])} copies "
-                     f"(suggest keep `{d['keeper']}`, the largest):")
+                     f"(suggest keep `{d['keeper']}`):")
             for b in sorted(d["members"], key=lambda b: -b["kb"]):
                 mark = "  ← keep" if b["book_id"] == d["keeper"] else ""
                 L.append(f"  - `{b['book_id']}`  {b['kb']} KB  added {b['added']}{mark}")
