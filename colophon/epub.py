@@ -69,7 +69,7 @@ def _dc(opf, tag):
 
 
 def inspect(path):
-    """Return the file's signals as a dict, or None when its container or OPF is unreadable.
+    """Return the file's signals as a dict, or None when its container, OPF or a page is corrupt.
 
     `colophon_text` is "" when no page looks like a copyright page."""
     try:
@@ -99,6 +99,8 @@ def inspect(path):
             pages.append(_strip(z.read(zp).decode('utf-8', 'replace')))
         except KeyError:
             continue
+        except Exception:  # the pages that are left could identify another book
+            return None
 
     best_text, best_score, best_hits = "", -1, 0
     n = len(pages)

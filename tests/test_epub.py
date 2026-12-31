@@ -1,10 +1,13 @@
 """EPUB inspection — pure / stdlib only, no network."""
+import contextlib
+import io
 import os
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
-from colophon import epub
+from colophon import cli, epub, hardcover, verify
 
 CONTAINER = ('<?xml version="1.0"?><container version="1.0" '
              'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
@@ -99,6 +102,30 @@ class Inspect(unittest.TestCase):
         with open(p, "w") as f:
             f.write("not a zip")
         self.assertIsNone(epub.inspect(p))
+
+    def _corrupt(self):
+        p = self._epub(['<dc:identifier>urn:isbn:9781466849358</dc:identifier>'])
+        with open(p, "rb") as f:
+            data = f.read()
+        with open(p, "wb") as f:
+            f.write(data.replace(b"bright cold", b"bright cyld", 1))
+        return p
+
+    def test_corrupt_page_makes_the_file_unreadable(self):
+        self.assertIsNone(epub.inspect(self._corrupt()))
+
+    def test_verify_holds_a_file_with_a_corrupt_page(self):
+        with mock.patch.object(hardcover, "book_by_isbn") as lookup:
+            verdict = verify.verify({"hcid": "1"}, self._corrupt())
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["verify", self._corrupt(), "--hcid", "1"])
+        self.assertEqual((verdict["verdict"], code), (verify.UNVERIFIABLE, 4))
+        lookup.assert_not_called()
+
+    def test_page_missing_from_the_archive_is_skipped(self):
+        p = os.path.join(self.dir, "missing.epub")
+        _write_epub(p, _opf([], with_copyright=True), with_copyright=False)
+        self.assertEqual(epub.inspect(p)["opf_title"], "Lock In")
 
 
 if __name__ == "__main__":
