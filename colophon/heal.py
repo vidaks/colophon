@@ -5,6 +5,7 @@ rest from that edition. `revert_run` puts the recorded state back.
 """
 import re
 import time
+import urllib.error
 
 from . import matcher
 from .grimmory import GrimmoryError, snapshot, signature, wait_for_change, when_free
@@ -158,6 +159,32 @@ def heal_refresh(g, store, run_id, book_id, title):
         raise
 
 
+def refresh_missing(g, store, run_id, book_ids):
+    """Have the server fill only the empty fields of these books. It does so after this
+    returns, so the changelog rows have no after-state."""
+    before = {}
+
+    def start():
+        # Taken again on each try, because the refresh that was running can change these books.
+        if store:
+            before.update((bid, snapshot(bid)) for bid in book_ids)
+        g.refresh(book_ids, refresh_covers=False, replace_mode="REPLACE_MISSING")
+
+    def record(error=None):
+        for bid, snap in before.items():
+            store.record(run_id, bid, "refresh-missing", False, error is None, error, snap, None,
+                         {"replaceMode": "REPLACE_MISSING"})
+
+    try:
+        when_free(start)
+    except (GrimmoryError, urllib.error.URLError):  # not started, so there is nothing to revert
+        raise
+    except Exception as e:
+        record(str(e))
+        raise
+    record()
+
+
 def heal_series(g, store, run_id, book_id, series_name=None, series_number=None, dry_run=True):
     """Update a book's series fields directly via REST PUT with changelog snapshot."""
     before = snapshot(book_id)
@@ -226,7 +253,7 @@ def _restore(g, book_id, before, refresh):
     return snapshot(book_id)
 
 
-_REVERTIBLE = ("heal", "heal-refresh", "heal-series")
+_REVERTIBLE = ("heal", "heal-refresh", "heal-series", "refresh-missing")
 
 
 def revert_run(g, store, run_id, dry_run=True):

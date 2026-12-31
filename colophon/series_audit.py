@@ -20,9 +20,9 @@ Categories:
 
 A fix writes the series fields, or sets the canonical ISBN and refreshes. A book without a
 series name that is on the canonical ISBN, or has none to change to, gets a REPLACE_MISSING
-refresh, which makes the server derive the series again and fills only empty fields. That
-refresh is not in the changelog, so `revert` cannot undo it. A title that disagrees can mean
-a wrong Hardcover ID, so such a book goes to the resolver before anything is locked.
+refresh, which makes the server derive the series again and fills only empty fields. A title
+that disagrees can mean a wrong Hardcover ID, so such a book goes to the resolver before
+anything is locked.
 """
 import os
 import random
@@ -31,7 +31,8 @@ import time
 from collections import defaultdict
 
 from . import audit, grimmory, hardcover, matcher
-from .heal import WrongWorkError, assert_preconditions, heal_book, heal_refresh, heal_series
+from .heal import (WrongWorkError, assert_preconditions, heal_book, heal_refresh, heal_series,
+                   refresh_missing)
 
 ABORT_ERRORS = 3
 # Per-run cap on books without a series name. The survey picks them at random, so a larger
@@ -311,8 +312,7 @@ def run(limit=None, apply=False, g=None, store=None, ungrouped_limit=None, force
         cats[cat].append(rec)
     if apply and regroup:
         try:
-            grimmory.when_free(lambda: g.refresh([bid for _, bid in regroup], refresh_covers=False,
-                                                 replace_mode="REPLACE_MISSING"))
+            refresh_missing(g, store, run_id, [bid for _, bid in regroup])
             for rec, _ in regroup:
                 rec["applied"] = True
             regrouped = len(regroup)

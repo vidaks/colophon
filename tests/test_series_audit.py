@@ -1,9 +1,13 @@
 """series_audit categorization + the maintain series phase. No network, no writes."""
+import os
+import tempfile
 import time
 import unittest
+import urllib.error
 from unittest import mock
 
-from colophon import maintain, series_audit
+from colophon import heal, maintain, oversight, series_audit
+from colophon.store import Store
 
 
 def _stub_lookup(mapping):
@@ -305,6 +309,52 @@ class RunRegroup(unittest.TestCase):
         self.assertEqual(res["regrouped"], 1)
         self.assertEqual(g.calls, [([9], "REPLACE_MISSING")])
         self.assertTrue(res["categories"]["series-name-missing"][0]["applied"])
+
+    def _apply(self, g, book):
+        store = Store(path=os.path.join(tempfile.mkdtemp(), "t.db"))
+        with mock.patch.object(heal, "snapshot", side_effect=lambda bid: dict(book)), \
+             mock.patch.object(series_audit.grimmory, "snapshot", side_effect=lambda bid: dict(book)), \
+             mock.patch.object(series_audit.grimmory.time, "sleep"):
+            res = series_audit.run(apply=True, g=g, store=store)
+            if res["run_id"]:
+                heal.revert_run(g, store, res["run_id"], dry_run=False)
+        return res, [r for r in store.recent(9) if r["action"] != "revert"]
+
+    def test_batch_is_recorded_and_revert_empties_the_filled_fields(self):
+        book = {"title": "The Ungrouped One", "series_name": None, "description": None}
+        filled = {}
+
+        class Server:
+            def refresh(self, ids, refresh_covers=True, replace_mode="REPLACE_ALL"):
+                filled.update(series_name="Foundation", description="Text")
+                book.update(filled)
+
+            def put_metadata(self, bid, meta, clear_flags=None):
+                filled["cleared"] = clear_flags
+                filled["title"] = meta["title"]
+
+        res, rows = self._apply(Server(), book)
+        self.assertEqual(res["regrouped"], 1)
+        self.assertEqual([(r["action"], r["book_id"], r["ok"], r["run_id"]) for r in rows],
+                         [("refresh-missing", 9, 1, res["run_id"])])
+        self.assertEqual(filled["cleared"], {"seriesName": True, "description": True})
+        self.assertEqual(filled["title"], "The Ungrouped One")
+
+    def test_only_a_refresh_that_may_have_started_is_recorded(self):
+        for error, recorded in ((series_audit.grimmory.GrimmoryError("500"), 0),
+                                (urllib.error.URLError("refused"), 0), (TimeoutError("slow"), 1)):
+            g = mock.Mock()
+            g.refresh.side_effect = error
+            res, rows = self._apply(g, {"title": "The Ungrouped One"})
+            self.assertEqual((res["regrouped"], res["errors"]), (0, 1))
+            self.assertEqual([r["ok"] for r in rows], [0] * recorded)
+
+    def test_oversight_counts_the_refresh_as_a_write(self):
+        store = Store(path=os.path.join(tempfile.mkdtemp(), "t.db"))
+        for run in ("run-1", "run-2"):
+            store.record(run, 9, "refresh-missing", False, True)
+        res = oversight.review(store)
+        self.assertEqual((res["writes"], res["verdict"]), (2, "DRIFT"))
 
 
 class _FakeStore:

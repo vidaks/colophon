@@ -153,7 +153,7 @@ python3 -m colophon.cli revert <run_id> --apply
 
 Keep two considerations in mind:
 
-1. **What `revert` cannot undo:** The `enrich` command and the `series-audit` refresh that fills in a missing series name only ask the server to fill empty fields. They are not in the changelog, so `revert` cannot undo them. Books and files that `dedup` deletes cannot be restored either.
+1. **What `revert` cannot undo:** The `enrich` command only asks the server to fill empty fields. Its refreshes are not in the changelog, so `revert` cannot undo them. The `series-audit` refresh that fills in a missing series name is in the changelog, but `revert` empties only the fields that the changelog holds. Filled-in authors, categories and publication dates, for example, stay. Books and files that `dedup` deletes cannot be restored either.
 2. **Third-party data:** `resolve` and `verify` send book titles and author names to Hardcover and Anthropic. For an uncertain match they also send the EPUB's copyright page to Anthropic, and with `COLOPHON_ESCALATION_MODEL` set `resolve` sends the opening pages as well (up to 6,000 characters). `maintain` runs `resolve`. The other commands send only Hardcover IDs to Hardcover, but every refresh, also the one that `enrich` starts, makes the book server query its own metadata providers. Do not run `resolve`, `verify` or `maintain` on books whose titles you do not wish to send to external APIs.
 
 ## Architecture and Portability
