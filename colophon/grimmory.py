@@ -170,20 +170,27 @@ class Grimmory:
 
     def delete_books(self, book_ids):
         """Delete books AND their files, which cannot be undone. Refused unless
-        COLOPHON_ALLOW_DELETE=1. `ids` is a query parameter: a JSON body gets a 500. When the
-        server cannot delete a file it answers 207 and this raises, with the records already
-        gone and the file still on disk."""
+        COLOPHON_ALLOW_DELETE=1. `ids` is a query parameter: a JSON body gets a 500.
+
+        Returns the IDs of the books whose record is gone but whose file the server could not
+        delete (answer 207)."""
         if os.environ.get("COLOPHON_ALLOW_DELETE") != "1":
             raise GrimmoryError(
                 "delete_books refused — removes records AND files; "
                 "set COLOPHON_ALLOW_DELETE=1 to enable (the acquisition gate does)")
         ids = [int(b) for b in book_ids]
         if not ids:
-            return None
+            return []
         st, resp = self._call("DELETE", "/books?ids=" + ",".join(str(i) for i in ids), None)
+        if st == 207:
+            try:
+                failed = {int(i) for i in json.loads(resp)["failedFileDeletions"]}
+            except (KeyError, TypeError, ValueError):
+                failed = set()
+            return sorted(failed) or ids
         if st not in (200, 204):
             raise GrimmoryError(f"DELETE /books?ids={ids} returned {st}: {resp[:200]}")
-        return resp
+        return []
 
     def get_book(self, book_id):
         """Fetch one book record from the server REST API."""

@@ -196,6 +196,8 @@ def render_summary(res):
             L.append(f"  - deleted book {d['book_id']} {d['title']!r} (kept {d['kept_book_id']})")
         for f in df:
             L.append(f"  - deleted file {f['file_id']} on book {f['book_id']} {f['title']!r} (kept file {f['kept_file_id']})")
+        for e in dd["errors"]:
+            L.append(f"  ! {e}")
 
     sa = res.get("series")
     if sa:
