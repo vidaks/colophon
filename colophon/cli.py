@@ -109,7 +109,7 @@ def cmd_revert(args, g, store):
     for r in results:
         print(f"  book {r['book_id']}: {'ok' if r.get('ok') else 'FAIL ' + str(r.get('error'))}"
               + (" (dry)" if r.get("dry_run") else ""))
-    return 0
+    return 0 if all(r["ok"] for r in results) else 1
 
 
 def cmd_backfill(args, g, store):
